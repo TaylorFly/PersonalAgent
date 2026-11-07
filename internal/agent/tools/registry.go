@@ -12,17 +12,13 @@ import (
 	"github.com/openai/openai-go/v3"
 )
 
-// Handler 是注册后统一的可调用形态：入参永远是 JSON 字节。
 type Handler func(ctx context.Context, args json.RawMessage) (string, error)
 
-// Entry 是注册表里的一条记录：给模型的定义 + 本地执行闭包。
 type Entry struct {
 	Name        string
 	Description string
-	// ArgType 是工具函数的入参类型（必须是具体类型）。
-	ArgType reflect.Type
-	// Def 可以直接塞进 ChatCompletionNewParams.Tools。
-	Def openai.ChatCompletionToolUnionParam
+	ArgType     reflect.Type
+	Def         openai.ChatCompletionToolUnionParam
 
 	fn  reflect.Value
 	run Handler
