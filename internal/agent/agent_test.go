@@ -1,30 +1,48 @@
 package agent
 
 import (
-	"fmt"
-	"gin-learn/internal/agent/tools"
+	"context"
 	"testing"
+	"time"
+
+	"gin-learn/internal/agent/sandbox"
+	"gin-learn/internal/agent/tools"
 
 	"github.com/openai/openai-go/v3"
 )
 
 func TestAgent(t *testing.T) {
-	credential, _ := NewCredential()
-	agent := NewAgent(credential)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
 
-	msgs := []Prompt{
-		openai.SystemMessage("你是一个中文助手"),
-		openai.UserMessage("写一个训练CIFAR10的神经网络,写即可，无需训练"),
+	cred, err := NewCredential()
+	if err != nil {
+		t.Fatal(err)
 	}
-	resp, _ := agent.Run(msgs)
-	fmt.Println(resp)
+
+	box, err := sandbox.Start(ctx, "test-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+
+	reg := tools.NewSandboxRegistry(box)
+	agent := NewAgent(cred)
+
+	reply, err := agent.Run(ctx, reg, []Prompt{
+		openai.SystemMessage("你是一个中文助手"),
+		openai.UserMessage("在 /workspace 写一个 hello.py，打印斐波那契前 10 项，然后跑给我看"),
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	t.Logf("AI: %s", reply)
 }
 
-func TestJson(t *testing.T) {
-	type IntentAnalysis struct {
-		Category string   `json:"category" jsonschema_description:"意图分类，如咨询、投诉、退单"`
-		Tags     []string `json:"tags"     jsonschema_description:"意图标签列表"`
-		Urgent   bool     `json:"urgent"   jsonschema_description:"是否为紧急件"`
-	}
-	t.Log(tools.SchemaOf[IntentAnalysis]())
+func TestDocker(t *testing.T) {
+	ctx := context.Background()
+	sanbox, _ := sandbox.Start(ctx, "demo")
+	defer sanbox.Close()
+	res, _ := sanbox.Exec(ctx, "pwd", time.Second)
+	t.Log("result: ", res)
 }

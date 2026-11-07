@@ -7,5 +7,5 @@ run:
 clean:
 	rm -rf bin
 
-test_agent:
-	go test ./internal/agent/ -run TestAgent -v -count=1
+test:
+	go test ./internal/agent/ -run TestDocker -v -count=1

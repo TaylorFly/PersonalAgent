@@ -4,11 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"gin-learn/internal/agent/tools"
-	"os"
-	"strings"
-	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -19,7 +15,6 @@ type Prompt = openai.ChatCompletionMessageParamUnion
 type Agent struct {
 	credential *Credential
 	client     *openai.Client
-	registry   *tools.Registry
 }
 
 func NewAgent(c *Credential) *Agent {
@@ -27,43 +22,20 @@ func NewAgent(c *Credential) *Agent {
 		option.WithBaseURL(c.BaseUrl),
 		option.WithAPIKey(c.ApiKey),
 	)
-
-	root := strings.TrimSpace(os.Getenv("AGENT_FILE_ROOT"))
-	if root == "" {
-		root = DefaultFileRoot
-	}
-	registry, err := tools.NewFileRegistry(root)
-	if err != nil {
-		panic(fmt.Sprintf("初始化文件工具失败: %v", err))
-	}
-
-	return &Agent{c, &client, registry}
+	return &Agent{c, &client}
 }
 
-// DefaultFileRoot 是文件工具允许读写的根目录，可用 AGENT_FILE_ROOT 覆盖。
-// 注意：这个目录就是模型能看到的整个世界，别指向仓库本身，
-// 否则模型能读到 .env（里面有 API key）。
-const DefaultFileRoot = "/home/fly/test"
+// 最多几轮工具调用（防止模型反复调同一个工具烧钱）
+const maxSteps = 100
 
-// 最大工具调用轮数：防止模型反复调同一个工具把钱烧光
-const maxToolSteps = 20
-
-func (agent *Agent) Run(prompts []Prompt) (string, error) {
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		90*time.Second, // 一次工具往返 = 两次请求，30s 不够
-	)
-	defer cancel()
-
-	for range maxToolSteps {
-		resp, err := agent.client.Chat.Completions.New(
-			ctx,
-			openai.ChatCompletionNewParams{
-				Model:    agent.credential.Model,
-				Messages: prompts,
-				Tools:    agent.registry.ToolDefinitions(),
-			},
-		)
+// Run 跑一轮完整对话：模型要调工具就执行并把结果回填，直到它给出最终回答。
+func (a *Agent) Run(ctx context.Context, reg *tools.Registry, prompts []Prompt) (string, error) {
+	for range maxSteps {
+		resp, err := a.client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
+			Model:    a.credential.Model,
+			Messages: prompts,
+			Tools:    reg.ToolDefinitions(),
+		})
 		if err != nil {
 			return "", err
 		}
@@ -72,20 +44,19 @@ func (agent *Agent) Run(prompts []Prompt) (string, error) {
 		}
 
 		msg := resp.Choices[0].Message
-		prompts = append(prompts, msg.ToParam())
+		prompts = append(prompts, msg.ToParam()) // 回填 assistant（可能带 tool_calls）
 
 		if len(msg.ToolCalls) == 0 {
-			return msg.Content, nil
+			return msg.Content, nil // 没有工具调用 = 最终回答
 		}
 
 		for _, tc := range msg.ToolCalls {
-			out, err := agent.registry.Run(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
+			out, err := reg.Run(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 			if err != nil {
-				out = "ERROR: " + err.Error() // 错误也回给模型，让它自己纠正
+				out = "ERROR: " + err.Error() // 错误回给模型，让它自己改
 			}
 			prompts = append(prompts, openai.ToolMessage(out, tc.ID))
 		}
 	}
-
 	return "", errors.New("工具调用轮数超限")
 }

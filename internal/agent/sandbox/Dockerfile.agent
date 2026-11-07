@@ -1,0 +1,41 @@
+# 沙箱镜像：给 Agent 的 Bash/文件工具用
+# 构建：docker build -t agent-sandbox:dev -f internal/agent/sandbox/Dockerfile.agent .
+#
+# 原则：
+#   - 只装"读代码 / 跑脚本"常用的东西，装得越少攻击面越小
+#   - 不装 curl/wget（配合 --network none 让外发请求直接失败）
+#   - 不装 sudo/ssh
+FROM debian:12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bash \
+        coreutils \
+        findutils \
+        grep \
+        sed \
+        gawk \
+        git \
+        ripgrep \
+        jq \
+        procps \
+        python3 \
+        python3-pip \
+        python3-venv \
+        ca-certificates \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# 非 root 用户（uid/gid 与宿主机对齐，见 DockerSandbox 的 --user 参数）
+RUN groupadd -g 1000 agent && useradd -m -u 1000 -g 1000 -s /bin/bash agent && \
+    mkdir -p /workspace && chown 1000:1000 /workspace
+
+USER 1000:1000
+WORKDIR /workspace
+
+# 容器只是"睡着的执行环境"，命令由 docker exec 注入
+CMD ["sleep", "infinity"]
