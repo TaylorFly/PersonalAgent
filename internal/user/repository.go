@@ -1,11 +1,10 @@
-package repository
+package user
 
 import (
 	"context"
 	"errors"
 
 	"gin-learn/internal/exception"
-	"gin-learn/internal/model"
 
 	"gorm.io/gorm"
 )
@@ -19,13 +18,13 @@ func NewUserRepository(db *gorm.DB) *UserRepository {
 }
 
 func (r *UserRepository) Create(
-	ctx context.Context, user *model.User,
+	ctx context.Context, user *User,
 ) error {
 	return r.db.WithContext(ctx).Create(user).Error
 }
 
-func (r *UserRepository) GetByID(ctx context.Context, id int64) (model.User, error) {
-	var user model.User
+func (r *UserRepository) GetByID(ctx context.Context, id int64) (User, error) {
+	var user User
 	err := r.db.WithContext(ctx).First(&user, id).Error
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -34,14 +33,14 @@ func (r *UserRepository) GetByID(ctx context.Context, id int64) (model.User, err
 	return user, err
 }
 
-func (r *UserRepository) GetByAccount(ctx context.Context, account string) (*model.User, error) {
-	var user model.User
+func (r *UserRepository) GetByAccount(ctx context.Context, account string) (*User, error) {
+	var user User
 	err := r.db.WithContext(ctx).First(&user, "account = ?", account).Error
 	return &user, err
 }
 
-func (r *UserRepository) GetAll(ctx context.Context) ([]model.User, error) {
-	var users []model.User
+func (r *UserRepository) GetAll(ctx context.Context) ([]User, error) {
+	var users []User
 	err := r.db.WithContext(ctx).Find(&users).Error
 	return users, err
 }

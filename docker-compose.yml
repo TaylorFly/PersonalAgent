@@ -1,0 +1,28 @@
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: gin-learn-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-dev}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-ginlearn}
+      MYSQL_USER: ${MYSQL_USER:-ginlearn}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-dev}
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysqldata:/var/lib/mysql
+    command:
+      # as_cs：大小写敏感，否则 unique(account) 挡不住 Tom/tom
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_as_cs
+      # 与 DSN 里的 loc=Local 对齐；服务器跑 UTC 时改成 +00:00
+      - --default-time-zone=+08:00
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-dev}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  mysqldata:

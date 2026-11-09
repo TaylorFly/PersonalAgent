@@ -1,8 +1,5 @@
-build:
-	go build -o bin/app
-
 run:
-	./bin/app
+	go run ./cmd/main.go
 
 clean:
 	rm -rf bin

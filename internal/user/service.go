@@ -1,34 +1,32 @@
-package service
+package user
 
 import (
 	"context"
 	"errors"
 	"gin-learn/internal/exception"
-	"gin-learn/internal/model"
-	"gin-learn/internal/repository"
 	"gin-learn/internal/util"
 
 	"golang.org/x/crypto/bcrypt"
 )
 
 type UserService struct {
-	r       *repository.UserRepository
+	r       *UserRepository
 	manager *util.Manager
 }
 
-func NewUserService(r *repository.UserRepository, manager *util.Manager) *UserService {
+func NewUserService(r *UserRepository, manager *util.Manager) *UserService {
 	return &UserService{r, manager}
 }
 
-func (s *UserService) GetByID(ctx context.Context, id int64) (model.User, error) {
+func (s *UserService) GetByID(ctx context.Context, id int64) (User, error) {
 	return s.r.GetByID(ctx, id)
 }
 
-func (s *UserService) GetAll(ctx context.Context) ([]model.User, error) {
+func (s *UserService) GetAll(ctx context.Context) ([]User, error) {
 	return s.r.GetAll(ctx)
 }
 
-func (s *UserService) Register(ctx context.Context, user *model.UserRegisterRequest) error {
+func (s *UserService) Register(ctx context.Context, user *UserRegisterRequest) error {
 	account := user.Account
 	password := user.Password
 	checkPassword := user.CheckPassword
@@ -39,7 +37,7 @@ func (s *UserService) Register(ctx context.Context, user *model.UserRegisterRequ
 	if err != nil {
 		return exception.ErrInternalError
 	}
-	ret := model.User{
+	ret := User{
 		Account:  account,
 		Password: string(hash),
 	}
@@ -48,7 +46,7 @@ func (s *UserService) Register(ctx context.Context, user *model.UserRegisterRequ
 	return err
 }
 
-func (s *UserService) Login(ctx context.Context, userLoginReq *model.UserLoginRequest) (string, error) {
+func (s *UserService) Login(ctx context.Context, userLoginReq *UserLoginRequest) (string, error) {
 	user, err := s.r.GetByAccount(ctx, userLoginReq.Account)
 	if err != nil || user == nil {
 		return "", err

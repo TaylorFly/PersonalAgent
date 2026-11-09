@@ -1,19 +1,17 @@
-package handler
+package user
 
 import (
 	"errors"
 	"gin-learn/internal/exception"
-	"gin-learn/internal/model"
-	"gin-learn/internal/service"
 
 	"github.com/gin-gonic/gin"
 )
 
 type UserHandler struct {
-	s *service.UserService
+	s *UserService
 }
 
-func NewUserHandler(s *service.UserService) *UserHandler {
+func NewUserHandler(s *UserService) *UserHandler {
 	return &UserHandler{s}
 }
 
@@ -41,7 +39,7 @@ func (h *UserHandler) GetAll(c *gin.Context) {
 }
 
 func (h *UserHandler) Register(c *gin.Context) {
-	var req model.UserRegisterRequest
+	var req UserRegisterRequest
 	if err := c.ShouldBind(&req); err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
@@ -55,7 +53,7 @@ func (h *UserHandler) Register(c *gin.Context) {
 }
 
 func (h *UserHandler) Login(c *gin.Context) {
-	var req model.UserLoginRequest
+	var req UserLoginRequest
 	if err := c.ShouldBind(&req); err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
