@@ -32,6 +32,11 @@ const maxSteps = 100
 
 // Run 跑一轮完整对话：模型要调工具就执行并把结果回填，直到它给出最终回答。
 func (a *Agent) Run(ctx context.Context, reg *tools.Registry, botID int64, prompts []Prompt) {
+
+	publish := func(ev core.ChatEvent) {
+		a.bus.Publish(botID, ev)
+	}
+
 	for range maxSteps {
 		resp, err := a.client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
 			Model:    a.credential.Model,
@@ -39,11 +44,11 @@ func (a *Agent) Run(ctx context.Context, reg *tools.Registry, botID int64, promp
 			Tools:    reg.ToolDefinitions(),
 		})
 		if err != nil {
-			a.bus.Publish(botID, core.NewError(err, botID))
+			publish(core.NewError(err, botID))
 			return
 		}
 		if len(resp.Choices) == 0 {
-			a.bus.Publish(botID, core.NewError(errors.New("模型没有返回 choices"), botID))
+			publish(core.NewError(errors.New("模型没有返回 choices"), botID))
 			return
 		}
 
@@ -56,7 +61,9 @@ func (a *Agent) Run(ctx context.Context, reg *tools.Registry, botID int64, promp
 		}
 
 		for _, tc := range msg.ToolCalls {
+			publish(core.NewToolCall(tc, botID))
 			out, err := reg.Run(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
+
 			if err != nil {
 				out = "ERROR: " + err.Error() // 错误回给模型，让它自己改
 			}
