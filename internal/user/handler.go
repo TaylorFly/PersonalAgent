@@ -2,7 +2,6 @@ package user
 
 import (
 	"errors"
-	"gin-learn/internal/exception"
 
 	"github.com/gin-gonic/gin"
 )
@@ -22,7 +21,7 @@ func (h *UserHandler) GetByID(c *gin.Context) {
 		return
 	}
 	user, err := h.s.GetByID(c.Request.Context(), id.(int64))
-	if errors.Is(err, exception.ErrUserNotFound) {
+	if errors.Is(err, ErrUserNotFound) {
 		c.JSON(400, gin.H{"error": "user not found"})
 		return
 	}

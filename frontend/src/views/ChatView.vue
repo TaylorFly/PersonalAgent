@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import BrandMark from '../components/BrandMark.vue'
 import ChatSidebar from '../components/ChatSidebar.vue'
@@ -8,6 +8,7 @@ import {
   active,
   activeId,
   createSession,
+  loadSessions,
   notice,
   pending,
   removeSession,
@@ -23,8 +24,14 @@ const open = ref(false) // 手机上的侧栏开关
 const text = ref('')
 const scroller = ref(null)
 const area = ref(null)
+const naming = ref(null) // “新对话”先在这里问名字
+const botName = ref('')
+const namingError = ref('')
+const creating = ref(false)
 
 const messages = computed(() => active.value?.messages ?? [])
+
+onMounted(loadSessions)
 
 const ideas = ['解释 agent.go 里的工具循环', '统计仓库里各种文件的行数', '跑 go test 并总结失败用例']
 
@@ -56,8 +63,24 @@ function onKeydown(event) {
 }
 
 function newChat() {
-  createSession()
-  open.value = false
+  botName.value = ''
+  namingError.value = ''
+  naming.value.showModal()
+}
+
+async function confirmNew() {
+  const name = botName.value.trim()
+  if (!name || creating.value) return
+  creating.value = true
+  try {
+    await createSession(name)
+    naming.value.close()
+    open.value = false
+  } catch (err) {
+    namingError.value = `建失败：${err.message}`
+  } finally {
+    creating.value = false
+  }
 }
 
 function pick(id) {
@@ -142,6 +165,31 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
         </form>
       </div>
     </main>
+
+    <dialog ref="naming" class="dialog" aria-labelledby="naming-title">
+      <form @submit.prevent="confirmNew">
+        <h2 id="naming-title">给这个 Bot 起个名字</h2>
+        <div class="field">
+          <label for="bot-name">名称</label>
+          <input
+            id="bot-name"
+            v-model="botName"
+            class="input"
+            maxlength="64"
+            autocomplete="off"
+            placeholder="例如：Go 助手"
+            autofocus
+          />
+        </div>
+        <p v-if="namingError" class="error" role="alert">{{ namingError }}</p>
+        <div class="act">
+          <button type="button" class="btn btn--line" @click="naming.close()">取消</button>
+          <button class="btn" :disabled="creating || !botName.trim()">
+            {{ creating ? '创建中…' : '创建' }}
+          </button>
+        </div>
+      </form>
+    </dialog>
   </div>
 </template>
 
@@ -157,6 +205,38 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
   z-index: 30;
   border: 0;
   background: rgba(6, 7, 8, 0.7);
+}
+
+/* 原生 dialog：Esc、焦点陷阱、遮罩都不用自己写 */
+.dialog {
+  width: min(340px, calc(100vw - 32px));
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+}
+.dialog::backdrop {
+  background: rgba(6, 7, 8, 0.7);
+}
+.dialog form {
+  display: grid;
+  gap: 16px;
+}
+.dialog h2 {
+  font-size: 17px;
+  font-weight: 600;
+}
+.act {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.btn--line {
+  border-color: var(--line);
+  background: none;
+  color: var(--muted);
+  font-weight: 500;
 }
 
 .main {

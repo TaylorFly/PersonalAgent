@@ -3,7 +3,6 @@ package user
 import (
 	"context"
 	"errors"
-	"gin-learn/internal/exception"
 	"gin-learn/internal/util"
 
 	"golang.org/x/crypto/bcrypt"
@@ -31,11 +30,11 @@ func (s *UserService) Register(ctx context.Context, user *UserRegisterRequest) e
 	password := user.Password
 	checkPassword := user.CheckPassword
 	if password != checkPassword {
-		return exception.ErrParamError
+		return ErrParamError
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(user.Password), bcrypt.DefaultCost)
 	if err != nil {
-		return exception.ErrInternalError
+		return ErrInternalError
 	}
 	ret := User{
 		Account:  account,

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"gin-learn/internal/bot"
 	"gin-learn/internal/middleware"
 	"gin-learn/internal/user"
 	"gin-learn/internal/util"
@@ -8,18 +9,33 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func NewRouter(h *user.UserHandler, manager *util.Manager) *gin.Engine {
+type Deps struct {
+	User    *user.UserHandler
+	Bot     *bot.BotHandler
+	Manager *util.Manager
+}
+
+func NewRouter(deps *Deps) *gin.Engine {
 	r := gin.Default()
 
-	api := r.Group("/api/user")
+	user := r.Group("/api/user")
 
-	api.POST("/login", h.Login)
-	api.POST("/register", h.Register)
+	user.POST("/login", deps.User.Login)
+	user.POST("/register", deps.User.Register)
 
-	protected := api.Group("")
-	protected.Use(middleware.JWTAuth(manager))
+	protectedUser := user.Group("")
+	protectedUser.Use(middleware.JWTAuth(deps.Manager))
 	{
-		protected.GET("/get/:id", h.GetByID)
+		protectedUser.GET("/get/:id", deps.User.GetByID)
 	}
+
+	bot := r.Group("/api/bot")
+	bot.Use(middleware.JWTAuth(deps.Manager))
+	{
+		bot.POST("/create", deps.Bot.Create)
+		bot.GET("/list_bots", deps.Bot.ListBots)
+		bot.GET("/remove", deps.Bot.RemoveBot)
+	}
+
 	return r
 }

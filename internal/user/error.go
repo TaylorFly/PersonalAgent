@@ -1,4 +1,4 @@
-package exception
+package user
 
 import "errors"
 

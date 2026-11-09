@@ -29,6 +29,7 @@ const KNOWN = [
   [/user not found/i, '账号不存在'],
   [/constraint/i, '账号已存在'],
   [/param error/i, '请检查填写内容'],
+  [/无法找到\s*bot/i, 'Bot 不存在或已被删除'],
 ]
 
 async function request(path, { method = 'GET', body, withAuth = true } = {}) {
@@ -74,4 +75,11 @@ export const api = {
   // 后端还没实现这两个接口，见 README
   sendMessage: (sessionId, content) =>
     request(`/user/chat/sessions/${sessionId}/messages`, { method: 'POST', body: { content } }),
+
+  // 一条 bot 就是一个会话；后端删除接口是 GET /bot/remove（沿用现有路由）
+  bots: {
+    list: () => request('/bot/list_bots'),
+    create: (name) => request('/bot/create', { method: 'POST', body: { bot_name: name } }),
+    remove: (id) => request(`/bot/remove?bot_id=${encodeURIComponent(id)}`),
+  },
 }

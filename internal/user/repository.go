@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"gin-learn/internal/exception"
-
 	"gorm.io/gorm"
 )
 
@@ -28,7 +26,7 @@ func (r *UserRepository) GetByID(ctx context.Context, id int64) (User, error) {
 	err := r.db.WithContext(ctx).First(&user, id).Error
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return user, exception.ErrUserNotFound
+		return user, ErrUserNotFound
 	}
 	return user, err
 }
