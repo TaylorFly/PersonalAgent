@@ -98,22 +98,24 @@ func (h *BotHandler) Stream(c *gin.Context) {
 		})
 		return
 	}
+	ch, cancel := h.bus.Subscribe(id)
+	defer cancel()
+	if err := h.service.StartAgent(id, userPrompt); err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 
+	// 返回true进入下一次调用，返回false则SSE停止
 	c.Stream(func(w io.Writer) bool {
-		ch, cancel := h.bus.Subscribe(id)
-		h.service.StartAgent(id, userPrompt)
-		defer cancel()
-
-		for {
-			select {
-			case <-c.Done():
+		select {
+		case <-c.Done(): // 前端关闭SSE
+			return false
+		case ev, ok := <-ch:
+			if !ok {
 				return false
-			case ev := <-ch:
-				{
-					c.SSEvent("resp", ev)
-					c.Writer.Flush()
-				}
 			}
+			c.SSEvent("resp", ev) // c.Stream 每轮自动 Flush
+			return !ev.IsFinal()  // output / error = 这一轮结束，收尾
 		}
 	})
 }

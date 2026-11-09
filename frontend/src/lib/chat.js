@@ -4,6 +4,7 @@ import { api } from '../api'
 import router from '../router'
 
 const KEY = 'agent.chat'
+let inflight = null // 当前这条流，logout / 重新发送时掐断
 const load = () => {
   try {
     return JSON.parse(localStorage.getItem(KEY) || '[]')
@@ -98,13 +99,19 @@ export async function removeSession(id) {
 }
 
 export function reset() {
+  inflight?.abort()
   sessions.value = []
   activeId.value = ''
 }
 
+// 工具输出可能是整份文件，气泡里只显示开头
+const short = (s = '', n = 400) => (s.length > n ? s.slice(0, n) + '…' : s)
+
 function addMessage(session, role, content) {
   session.messages.push({ id: newId(), role, content })
   session.at = Date.now()
+  // 返回数组里的元素（响应式代理），直接改原始对象不会触发重新渲染
+  return session.messages[session.messages.length - 1]
 }
 
 export async function send(text) {
@@ -123,20 +130,36 @@ export async function send(text) {
   addMessage(session, 'user', content)
   if (session.messages.length === 1) session.title = content.slice(0, 20)
 
+  inflight?.abort()
+  inflight = new AbortController()
   pending.value = true
+  let reply = null // 收到第一个事件才建气泡，跑工具期间只显示转圈
+  const fill = (c) => {
+    if (!reply) reply = addMessage(session, 'assistant', c)
+    else reply.content = c
+  }
+
   try {
-    const data = await api.sendMessage(session.id, content)
-    addMessage(session, 'assistant', data.content)
+    await api.streamAgent(
+      session.id,
+      content,
+      (ev) => {
+        const p = ev.payload
+        if (ev.type === 'output') fill(p || '（空回复）')
+        else if (ev.type === 'error') fill(`出错了：${p}`)
+        else if (ev.type === 'tool_call')
+          addMessage(session, 'tool', `→ ${p.tool_name} ${short(p.tool_arguments)}`)
+        else if (ev.type === 'tool_resp')
+          addMessage(session, 'tool', `← ${p.tool_name} ${short(p.tool_resp)}`)
+      },
+      inflight.signal,
+    )
     notice.value = ''
+    if (!reply) fill('（没有返回内容）')
   } catch (err) {
-    if (err.status === 401) {
-      router.replace('/login')
-    } else if (err.status === 404 || err.status === 0) {
-      notice.value = '对话接口还没接上，下面只是本地回显。'
-      addMessage(session, 'assistant', `（本地预览）收到「${content}」`)
-    } else {
-      addMessage(session, 'assistant', `出错了：${err.message}`)
-    }
+    if (err.name === 'AbortError') return
+    if (err.status === 401) router.replace('/login')
+    else fill(`出错了：${err.message}`)
   } finally {
     pending.value = false
   }

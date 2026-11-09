@@ -15,14 +15,16 @@ type ChatEvent struct {
 func NewToolCall(toolcall openai.ChatCompletionMessageToolCallUnion, botID int64) ChatEvent {
 	content := map[string]string{
 		"tool_id":        toolcall.ID,
+		"tool_name":      toolcall.Function.Name,
 		"tool_arguments": toolcall.Function.Arguments,
 	}
 	return ChatEvent{"tool_call", content, botID}
 }
-func NewToolResponse(toolResp, tool_id string, botID int64) ChatEvent {
+func NewToolResponse(toolResp, toolID, toolName string, botID int64) ChatEvent {
 	content := map[string]string{
+		"tool_id":   toolID,
+		"tool_name": toolName,
 		"tool_resp": toolResp,
-		"tool_id":   tool_id,
 	}
 	return ChatEvent{"tool_resp", content, botID}
 }
@@ -31,6 +33,12 @@ func NewError(err error, botID int64) ChatEvent {
 }
 func NewFinalOutput(content string, botID int64) ChatEvent {
 	return ChatEvent{"output", content, botID}
+}
+
+// IsFinal：这一轮 agent 已经结束（正常答完或报错），SSE 可以收尾了。
+// 注意别把 tool_call / tool_resp 算进来，它们只是中间过程。
+func (ev ChatEvent) IsFinal() bool {
+	return ev.Type == "output" || ev.Type == "error"
 }
 
 type EventBus struct {

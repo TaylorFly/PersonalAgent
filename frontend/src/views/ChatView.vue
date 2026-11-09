@@ -359,6 +359,21 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
 .msg--user {
   justify-content: flex-end;
 }
+.msg--tool {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.msg--tool p {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--dim);
+  max-height: 180px;
+  overflow: auto;
+}
+
 .msg--user p {
   max-width: 82%;
   padding: 9px 14px;

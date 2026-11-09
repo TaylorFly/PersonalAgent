@@ -67,8 +67,10 @@ func (a *Agent) Run(ctx context.Context, reg *tools.Registry, botID int64, promp
 			if err != nil {
 				out = "ERROR: " + err.Error() // 错误回给模型，让它自己改
 			}
-			a.bus.Publish(botID, core.NewToolResponse(out, tc.ID, botID))
+			a.bus.Publish(botID, core.NewToolResponse(out, tc.ID, tc.Function.Name, botID))
 			prompts = append(prompts, openai.ToolMessage(out, tc.ID))
 		}
 	}
+	// 跑满 maxSteps 都没给出最终回答：也要发一条终止事件，否则 SSE 永远收不了尾
+	a.bus.Publish(botID, core.NewError(errors.New("工具调用轮数超限"), botID))
 }
