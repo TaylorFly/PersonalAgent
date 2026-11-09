@@ -2,6 +2,9 @@ package bot
 
 import (
 	"errors"
+	"gin-learn/internal/agent"
+	"gin-learn/internal/agent/core"
+	"io"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -9,10 +12,12 @@ import (
 
 type BotHandler struct {
 	service *BotService
+	agent   *agent.Agent
+	bus     *core.EventBus
 }
 
-func NewBotHandler(service *BotService) *BotHandler {
-	return &BotHandler{service: service}
+func NewBotHandler(service *BotService, agent *agent.Agent, bus *core.EventBus) *BotHandler {
+	return &BotHandler{service: service, agent: agent, bus: bus}
 }
 
 func (h *BotHandler) Create(c *gin.Context) {
@@ -74,4 +79,41 @@ func (h *BotHandler) RemoveBot(c *gin.Context) {
 	default:
 		c.Status(200)
 	}
+}
+
+func (h *BotHandler) Stream(c *gin.Context) {
+	botID, est1 := c.GetQuery("bot_id")
+	userPrompt, est2 := c.GetQuery("user_prompt")
+	if !est1 || !est2 {
+		c.JSON(400, gin.H{
+			"error": "Request Query Error",
+		})
+		return
+	}
+
+	id, err := strconv.ParseInt(botID, 10, 64)
+	if err != nil {
+		c.JSON(400, gin.H{
+			"error": "bot id不是一个数字",
+		})
+		return
+	}
+
+	c.Stream(func(w io.Writer) bool {
+		ch, cancel := h.bus.Subscribe(id)
+		h.service.StartAgent(id, userPrompt)
+		defer cancel()
+
+		for {
+			select {
+			case <-c.Done():
+				return false
+			case ev := <-ch:
+				{
+					c.SSEvent("resp", ev)
+					c.Writer.Flush()
+				}
+			}
+		}
+	})
 }

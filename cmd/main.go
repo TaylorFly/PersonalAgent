@@ -1,6 +1,8 @@
 package main
 
 import (
+	"gin-learn/internal/agent"
+	"gin-learn/internal/agent/core"
 	"gin-learn/internal/bot"
 	"gin-learn/internal/router"
 	"gin-learn/internal/user"
@@ -25,15 +27,19 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	manager, _ := util.NewManager(secret)
 
+	cred, err := agent.NewCredential()
+	bus := core.NewEventBus()
+	agent := agent.NewAgent(cred, bus)
+
+	manager, _ := util.NewManager(secret)
 	userRepo := user.NewUserRepository(db)
 	userService := user.NewUserService(userRepo, manager)
 	userHandler := user.NewUserHandler(userService)
 
 	botRepo := bot.NewBotRepository(db)
-	botService := bot.NewBotService(botRepo)
-	botHandler := bot.NewBotHandler(botService)
+	botService := bot.NewBotService(botRepo, agent)
+	botHandler := bot.NewBotHandler(botService, agent, bus)
 
 	routerDeps := router.Deps{
 		User:    userHandler,

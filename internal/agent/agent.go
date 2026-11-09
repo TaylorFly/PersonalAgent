@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"gin-learn/internal/agent/core"
 	"gin-learn/internal/agent/tools"
 
 	"github.com/openai/openai-go/v3"
@@ -15,21 +16,22 @@ type Prompt = openai.ChatCompletionMessageParamUnion
 type Agent struct {
 	credential *Credential
 	client     *openai.Client
+	bus        *core.EventBus
 }
 
-func NewAgent(c *Credential) *Agent {
+func NewAgent(c *Credential, bus *core.EventBus) *Agent {
 	client := openai.NewClient(
 		option.WithBaseURL(c.BaseUrl),
 		option.WithAPIKey(c.ApiKey),
 	)
-	return &Agent{c, &client}
+	return &Agent{c, &client, bus}
 }
 
 // 最多几轮工具调用（防止模型反复调同一个工具烧钱）
 const maxSteps = 100
 
 // Run 跑一轮完整对话：模型要调工具就执行并把结果回填，直到它给出最终回答。
-func (a *Agent) Run(ctx context.Context, reg *tools.Registry, prompts []Prompt) (string, error) {
+func (a *Agent) Run(ctx context.Context, reg *tools.Registry, botID int64, prompts []Prompt) {
 	for range maxSteps {
 		resp, err := a.client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
 			Model:    a.credential.Model,
@@ -37,17 +39,20 @@ func (a *Agent) Run(ctx context.Context, reg *tools.Registry, prompts []Prompt) 
 			Tools:    reg.ToolDefinitions(),
 		})
 		if err != nil {
-			return "", err
+			a.bus.Publish(botID, core.NewError(err, botID))
+			return
 		}
 		if len(resp.Choices) == 0 {
-			return "", errors.New("模型没有返回 choices")
+			a.bus.Publish(botID, core.NewError(errors.New("模型没有返回 choices"), botID))
+			return
 		}
 
 		msg := resp.Choices[0].Message
 		prompts = append(prompts, msg.ToParam()) // 回填 assistant（可能带 tool_calls）
 
 		if len(msg.ToolCalls) == 0 {
-			return msg.Content, nil // 没有工具调用 = 最终回答
+			a.bus.Publish(botID, core.NewFinalOutput(msg.Content, botID)) // 没有工具调用 = 最终回答
+			return
 		}
 
 		for _, tc := range msg.ToolCalls {
@@ -55,8 +60,8 @@ func (a *Agent) Run(ctx context.Context, reg *tools.Registry, prompts []Prompt) 
 			if err != nil {
 				out = "ERROR: " + err.Error() // 错误回给模型，让它自己改
 			}
+			a.bus.Publish(botID, core.NewToolResponse(out, tc.ID, botID))
 			prompts = append(prompts, openai.ToolMessage(out, tc.ID))
 		}
 	}
-	return "", errors.New("工具调用轮数超限")
 }
