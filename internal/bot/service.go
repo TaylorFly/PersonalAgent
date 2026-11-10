@@ -43,8 +43,7 @@ func (sv *BotService) RemoveBot(ctx context.Context, botID int64) error {
 }
 
 func (sv *BotService) StartAgent(ctx context.Context, botID int64, userPrompt string) error {
-	context := context.Background()
-	box, err := sandbox.Start(context, strconv.FormatUint(uint64(botID), 10))
+	box, err := sandbox.Start(ctx, strconv.FormatUint(uint64(botID), 10))
 	if err != nil {
 		return errors.New("启动沙箱失败")
 	}
@@ -65,7 +64,7 @@ func (sv *BotService) StartAgent(ctx context.Context, botID int64, userPrompt st
 
 		_, prompts, err := sv.LoadPrompts(ctx, botID, -1)
 		if err != nil {
-			_ = fmt.Errorf("load prompt error: %s", err.Error())
+			log.Printf("load prompt error: %s", err.Error())
 			return
 		}
 
@@ -75,7 +74,7 @@ func (sv *BotService) StartAgent(ctx context.Context, botID int64, userPrompt st
 			Reg:     reg,
 		}
 
-		sv.agent.Run(context, runSpec, func(ce core.ChatEvent) {
+		sv.agent.Run(ctx, runSpec, func(ce core.ChatEvent) {
 			sv.SendMessage(ctx, botID, ce)
 		})
 	}()
@@ -155,7 +154,11 @@ func displayPayload(ev core.ChatEvent) string {
 	case core.EventError:
 		s = ev.Error
 	}
-	return truncatePayload(s)
+	if ev.Type == core.EventAnswer {
+		return s
+	} else {
+		return truncatePayload(s)
+	}
 }
 
 // LoadPrompts 一次拿两样东西：
@@ -225,8 +228,9 @@ func rowToPrompt(row ChatHistory) (*core.ChatEventVO, agent.Prompt, error) {
 				return nil, agent.Prompt{}, fmt.Errorf("assistant 消息 id=%d 的 payload 解析失败: %w", row.ID, err)
 			}
 		}
+		// Final Answer
 		if len(payload.ToolCalls) == 0 {
-			vo := core.ChatEventVO{Type: core.EventAnswer, Payload: truncatePayload(row.Content)}
+			vo := core.ChatEventVO{Type: core.EventAnswer, Payload: row.Content}
 			return &vo, msg, nil
 		}
 		for _, tc := range payload.ToolCalls {

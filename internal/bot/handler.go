@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"errors"
 	"gin-learn/internal/agent"
 	"gin-learn/internal/agent/core"
@@ -121,7 +122,9 @@ func (h *BotHandler) Stream(c *gin.Context) {
 
 	ch, cancel := h.bus.Subscribe(id)
 	defer cancel()
-	if err := h.service.StartAgent(c.Request.Context(), id, userPrompt); err != nil {
+
+	ctx := context.WithoutCancel(c.Request.Context())
+	if err := h.service.StartAgent(ctx, id, userPrompt); err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
