@@ -81,6 +81,26 @@ func (h *BotHandler) RemoveBot(c *gin.Context) {
 	}
 }
 
+// History 返回一条 bot 的完整聊天记录（payload 已截断），刷新页面后用它还原对话。
+func (h *BotHandler) History(c *gin.Context) {
+	botID, exists := c.GetQuery("bot_id")
+	if !exists {
+		c.JSON(400, gin.H{"error": "需要包含bot_id"})
+		return
+	}
+	id, err := strconv.ParseInt(botID, 10, 64)
+	if err != nil {
+		c.JSON(400, gin.H{"error": "bot_id需要是数字"})
+		return
+	}
+	vos, _, err := h.service.LoadPrompts(c.Request.Context(), id, -1) // -1 = 全部
+	if err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(200, vos)
+}
+
 func (h *BotHandler) Stream(c *gin.Context) {
 	botID, est1 := c.GetQuery("bot_id")
 	userPrompt, est2 := c.GetQuery("user_prompt")
@@ -98,9 +118,10 @@ func (h *BotHandler) Stream(c *gin.Context) {
 		})
 		return
 	}
+
 	ch, cancel := h.bus.Subscribe(id)
 	defer cancel()
-	if err := h.service.StartAgent(id, userPrompt); err != nil {
+	if err := h.service.StartAgent(c.Request.Context(), id, userPrompt); err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
 	}
@@ -118,4 +139,33 @@ func (h *BotHandler) Stream(c *gin.Context) {
 			return !ev.IsFinal()  // output / error = 这一轮结束，收尾
 		}
 	})
+}
+
+func (h *BotHandler) LoadPrompts(c *gin.Context) {
+	botID, est1 := c.GetQuery("bot_id")
+	limit, est2 := c.GetQuery("limit")
+	if !est1 || !est2 {
+		c.JSON(400, gin.H{
+			"error": "Request Query Error",
+		})
+		return
+	}
+
+	id, err1 := strconv.ParseInt(botID, 10, 64)
+	lim, err2 := strconv.ParseInt(limit, 10, 32)
+	if err1 != nil || err2 != nil {
+		c.JSON(400, gin.H{
+			"error": "bot_id/limit不是一个数字",
+		})
+		return
+	}
+
+	ret, _, err := h.service.LoadPrompts(c.Request.Context(), id, int(lim))
+	if err != nil {
+		c.JSON(500, gin.H{
+			"error": err.Error(),
+		})
+		return
+	}
+	c.JSON(200, ret)
 }

@@ -35,6 +35,7 @@ func NewRouter(deps *Deps) *gin.Engine {
 		bot.POST("/create", deps.Bot.Create)
 		bot.GET("/list_bots", deps.Bot.ListBots)
 		bot.GET("/remove", deps.Bot.RemoveBot)
+		bot.GET("/history", deps.Bot.History)
 		bot.GET("/stream", deps.Bot.Stream)
 	}
 

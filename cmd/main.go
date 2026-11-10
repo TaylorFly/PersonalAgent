@@ -30,7 +30,7 @@ func main() {
 
 	cred, err := agent.NewCredential()
 	bus := core.NewEventBus()
-	agent := agent.NewAgent(cred, bus)
+	agent := agent.NewAgent(cred)
 
 	manager, _ := util.NewManager(secret)
 	userRepo := user.NewUserRepository(db)
@@ -38,7 +38,7 @@ func main() {
 	userHandler := user.NewUserHandler(userService)
 
 	botRepo := bot.NewBotRepository(db)
-	botService := bot.NewBotService(botRepo, agent)
+	botService := bot.NewBotService(botRepo, agent, bus)
 	botHandler := bot.NewBotHandler(botService, agent, bus)
 
 	routerDeps := router.Deps{

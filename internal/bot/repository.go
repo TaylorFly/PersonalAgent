@@ -40,3 +40,27 @@ func (repo *BotRepository) RemoveBot(ctx context.Context, botID int64) error {
 	}
 	return nil
 }
+
+func (repo *BotRepository) AppendHistory(ctx context.Context, chatHistory *ChatHistory) error {
+	return repo.db.WithContext(ctx).Create(chatHistory).Error
+}
+
+// ListHistory 取某个 bot 的聊天记录，按时间正序返回（老 -> 新）。
+// limit > 0 时只取最近 limit 条；limit <= 0（如 -1）表示全部。
+func (repo *BotRepository) ListHistory(ctx context.Context, botID int64, limit int) ([]ChatHistory, error) {
+	var rows []ChatHistory
+	q := repo.db.WithContext(ctx).Where("bot_id = ?", botID)
+
+	if limit > 0 {
+		// 倒序取最近 N 条（走 idx_chat_history_bot），再翻回正序，比 offset 分页便宜
+		if err := q.Order("id desc").Limit(limit).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
+			rows[i], rows[j] = rows[j], rows[i]
+		}
+		return rows, nil
+	}
+
+	return rows, q.Order("id asc").Find(&rows).Error
+}

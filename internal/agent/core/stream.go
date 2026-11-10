@@ -1,61 +1,89 @@
 package core
 
 import (
+	"encoding/json"
 	"sync"
 
 	"github.com/openai/openai-go/v3"
 )
 
+type EventType string
+
+// 事件类型就是 SSE 上的 type 字段，前端只认这四个值。
+// 注意它们是「流事件」，不是消息的 role：tool_call 落库后 role 是 assistant。
+const (
+	EventToolCall   EventType = "tool_call"   // assistant 决定调工具
+	EventToolResult EventType = "tool_result" // 工具执行完的结果
+	EventAnswer     EventType = "answer"      // 最终回答
+	EventError      EventType = "error"
+
+	EventUser EventType = "user" // 用户
+)
+
 type ChatEvent struct {
-	Type    string `json:"type"`
-	Payload any    `json:"payload"`
-	BotID   int64  `json:"user_id"`
+	Type  EventType
+	BotID int64
+
+	Answer     string
+	ToolCall   openai.ChatCompletionMessageToolCallUnion
+	ToolName   string
+	ToolResult openai.ChatCompletionMessageParamUnion
+	Error      string
 }
 
-func NewToolCall(toolcall openai.ChatCompletionMessageToolCallUnion, botID int64) ChatEvent {
-	content := map[string]string{
-		"tool_id":        toolcall.ID,
-		"tool_name":      toolcall.Function.Name,
-		"tool_arguments": toolcall.Function.Arguments,
-	}
-	return ChatEvent{"tool_call", content, botID}
+type ChatEventVO struct {
+	Type    EventType `json:"type"`
+	BotID   int64     `json:"bot_id"`
+	Payload string    `json:"payload"`
 }
-func NewToolResponse(toolResp, toolID, toolName string, botID int64) ChatEvent {
-	content := map[string]string{
-		"tool_id":   toolID,
-		"tool_name": toolName,
-		"tool_resp": toolResp,
-	}
-	return ChatEvent{"tool_resp", content, botID}
+
+func NewToolCall(toolCall openai.ChatCompletionMessageToolCallUnion, botID int64) ChatEvent {
+	return ChatEvent{Type: EventToolCall, ToolCall: toolCall, BotID: botID}
+}
+func NewToolResult(toolName string, toolMessage openai.ChatCompletionMessageParamUnion, botID int64) ChatEvent {
+	return ChatEvent{Type: EventToolResult, ToolName: toolName, ToolResult: toolMessage, BotID: botID}
 }
 func NewError(err error, botID int64) ChatEvent {
-	return ChatEvent{"error", err.Error(), botID}
+	return ChatEvent{Type: EventError, Error: err.Error(), BotID: botID}
 }
-func NewFinalOutput(content string, botID int64) ChatEvent {
-	return ChatEvent{"output", content, botID}
+func NewAnswer(content string, botID int64) ChatEvent {
+	return ChatEvent{Type: EventAnswer, Answer: content, BotID: botID}
 }
 
-// IsFinal：这一轮 agent 已经结束（正常答完或报错），SSE 可以收尾了。
-// 注意别把 tool_call / tool_resp 算进来，它们只是中间过程。
-func (ev ChatEvent) IsFinal() bool {
-	return ev.Type == "output" || ev.Type == "error"
+func (ev ChatEventVO) IsFinal() bool {
+	return ev.Type == EventAnswer || ev.Type == EventError
+}
+
+func ToolResultOf(msg openai.ChatCompletionMessageParamUnion) (content, toolCallID string) {
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return "", ""
+	}
+	var v struct {
+		Content    string `json:"content"`
+		ToolCallID string `json:"tool_call_id"`
+	}
+	if json.Unmarshal(raw, &v) != nil {
+		return "", ""
+	}
+	return v.Content, v.ToolCallID
 }
 
 type EventBus struct {
 	mu   sync.Mutex
-	subs map[int64]map[chan ChatEvent]struct{} // Bot -> 可能对应多条连接
+	subs map[int64]map[chan ChatEventVO]struct{} // Bot -> 可能对应多条连接
 }
 
 func NewEventBus() *EventBus {
-	return &EventBus{subs: make(map[int64]map[chan ChatEvent]struct{})}
+	return &EventBus{subs: make(map[int64]map[chan ChatEventVO]struct{})}
 }
 
-func (bus *EventBus) Subscribe(botID int64) (chan ChatEvent, func()) {
-	ch := make(chan ChatEvent, 64)
+func (bus *EventBus) Subscribe(botID int64) (chan ChatEventVO, func()) {
+	ch := make(chan ChatEventVO, 64)
 	bus.mu.Lock()
 
 	if bus.subs[botID] == nil {
-		bus.subs[botID] = map[chan ChatEvent]struct{}{}
+		bus.subs[botID] = map[chan ChatEventVO]struct{}{}
 	}
 	bus.subs[botID][ch] = struct{}{}
 
@@ -70,7 +98,7 @@ func (bus *EventBus) Subscribe(botID int64) (chan ChatEvent, func()) {
 	}
 }
 
-func (bus *EventBus) Publish(botID int64, ev ChatEvent) {
+func (bus *EventBus) Publish(botID int64, ev ChatEventVO) {
 	bus.mu.Lock()
 	defer bus.mu.Unlock()
 

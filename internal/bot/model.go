@@ -20,20 +20,25 @@ type Bot struct {
 }
 
 type ChatHistory struct {
-	ID               int64           `gorm:"primaryKey" json:"id"`
-	BotID            int64           `json:"bot_id"`
-	ClientMsgID      string          `gorm:"size:64" json:"client_msg_id"`
-	Role             string          `gorm:"size:16" json:"role"`
-	Content          string          `gorm:"type:mediumtext" json:"content"`
-	Payload          json.RawMessage `json:"payload"`
-	PromptTokens     int             `json:"prompt_tokens"`
-	CompletionTokens int             `json:"completion_tokens"`
-	CreatedAt        time.Time       `json:"created_at"`
+	ID        int64           `gorm:"primaryKey" json:"id"`
+	BotID     int64           `json:"bot_id"`
+	Role      string          `gorm:"size:16" json:"role"` // system, user, assistant, tool
+	Content   string          `gorm:"type:mediumtext" json:"content"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt time.Time       `json:"created_at"`
 }
 
 type CreateBotRequest struct {
 	BotName string `json:"bot_name"`
 }
+
+// chat_history.role 的取值，和 DDL 里的 ck_chat_history_role 约束一一对应。
+const (
+	RoleSystem    = "system"
+	RoleUser      = "user"
+	RoleAssistant = "assistant"
+	RoleTool      = "tool"
+)
 
 func (ChatHistory) TableName() string { return "chat_history" }
 func (Bot) TableName() string         { return "bots" }

@@ -61,6 +61,8 @@ export async function loadSessions() {
   if (!sessions.value.some((s) => s.id === activeId.value)) {
     activeId.value = sessions.value[0]?.id || ''
   }
+  // 本地没有消息的会话，从后端拉一次记录
+  await loadHistory(activeId.value)
 }
 
 export async function createSession(title = '新对话') {
@@ -79,8 +81,30 @@ export async function createSession(title = '新对话') {
   return res.id
 }
 
-export function selectSession(id) {
+export async function selectSession(id) {
   activeId.value = id
+  await loadHistory(id)
+}
+
+// 从后端还原一条 bot 的聊天记录。payload 已在服务端截断，前端只负责上色。
+// 只在本地会话没有消息时拉：同一条 bot 的完整对话已经存 localStorage，不重复请求。
+export async function loadHistory(id) {
+  const session = sessions.value.find((s) => String(s.id) === String(id))
+  // shortcut: 非数字 id 是早期遗留的纯本地会话，后端没有，跳过
+  if (!session || session.messages.length || !/^\d+$/.test(String(id))) return
+
+  let vos
+  try {
+    vos = await api.bots.history(id)
+  } catch (err) {
+    return fail(err, '加载历史失败')
+  }
+  const mark = { tool_call: '→ ', tool_result: '← ' }
+  session.messages = (vos || []).map((vo) => ({
+    id: newId(),
+    role: vo.type === 'user' ? 'user' : vo.type in mark ? 'tool' : 'assistant',
+    content: (mark[vo.type] || '') + (vo.payload || '（空）'),
+  }))
 }
 
 export async function removeSession(id) {
@@ -145,12 +169,10 @@ export async function send(text) {
       content,
       (ev) => {
         const p = ev.payload
-        if (ev.type === 'output') fill(p || '（空回复）')
+        if (ev.type === 'answer') fill(p || '（空回复）')
         else if (ev.type === 'error') fill(`出错了：${p}`)
-        else if (ev.type === 'tool_call')
-          addMessage(session, 'tool', `→ ${p.tool_name} ${short(p.tool_arguments)}`)
-        else if (ev.type === 'tool_resp')
-          addMessage(session, 'tool', `← ${p.tool_name} ${short(p.tool_resp)}`)
+        else if (ev.type === 'tool_call') addMessage(session, 'tool', `→ ${short(p)}`)
+        else if (ev.type === 'tool_result') addMessage(session, 'tool', `← ${short(p)}`)
       },
       inflight.signal,
     )
