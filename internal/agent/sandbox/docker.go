@@ -61,11 +61,15 @@ type Docker struct {
 }
 
 // Start 起一个新容器。sessionID 决定容器名和 workspace 目录。
-func Start(ctx context.Context, sessionID string) (*Docker, error) {
+// seed 是首次创建时写进 workspace 的文件（key 是相对 workspace 的路径，已存在的跳过、永不覆盖）。
+func Start(ctx context.Context, sessionID string, seed map[string]string) (*Docker, error) {
 	name := "agent-sbx-" + safeName(sessionID)
 	hostWS := filepath.Join(BaseDir, safeName(sessionID))
 
 	if err := os.MkdirAll(hostWS, 0o777); err != nil {
+		return nil, err
+	}
+	if err := seedAgentDir(hostWS, seed); err != nil {
 		return nil, err
 	}
 
@@ -90,6 +94,27 @@ func Start(ctx context.Context, sessionID string) (*Docker, error) {
 
 // Workspace 是宿主机侧的 workspace 目录（想让别的进程读文件时用）。
 func (d *Docker) Workspace() string { return d.hostWS }
+
+// seedAgentDir 把初始文件（记忆文件）写进 workspace，容器内就是 /workspace/xxx，agent 自己能看能改。
+// 已存在的文件跳过：容器的生命周期只有一轮对话，人格和记忆必须活在宿主机上。
+func seedAgentDir(hostWS string, files map[string]string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	for rel, content := range files {
+		p := filepath.Join(hostWS, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o777); err != nil {
+			return err
+		}
+		if _, err := os.Stat(p); err == nil {
+			continue
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // Exec 在容器里执行一条命令。
 func (d *Docker) Exec(ctx context.Context, command string, timeout time.Duration) (Result, error) {
@@ -181,7 +206,7 @@ func (m *Manager) Open(ctx context.Context, sessionID string) (*Docker, error) {
 	if d, ok := m.m[sessionID]; ok {
 		return d, nil
 	}
-	d, err := Start(ctx, sessionID)
+	d, err := Start(ctx, sessionID, nil)
 	if err != nil {
 		return nil, err
 	}

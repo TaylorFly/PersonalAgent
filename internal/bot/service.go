@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 
 	"gin-learn/internal/agent"
 	"gin-learn/internal/agent/core"
@@ -43,7 +44,7 @@ func (sv *BotService) RemoveBot(ctx context.Context, botID int64) error {
 }
 
 func (sv *BotService) StartAgent(ctx context.Context, botID int64, userPrompt string) error {
-	box, err := sandbox.Start(ctx, strconv.FormatUint(uint64(botID), 10))
+	box, err := sandbox.Start(ctx, strconv.FormatUint(uint64(botID), 10), agent.MemorySeed())
 	if err != nil {
 		return errors.New("启动沙箱失败")
 	}
@@ -77,6 +78,11 @@ func (sv *BotService) StartAgent(ctx context.Context, botID int64, userPrompt st
 		sv.agent.Run(ctx, runSpec, func(ce core.ChatEvent) {
 			sv.SendMessage(ctx, botID, ce)
 		})
+
+		// 对话结束：让 agent 自己判断要不要记点什么（失败只记日志，不影响对话）
+		if err := sv.agent.RefineMemory(ctx, reg, botID, sv.transcript(ctx, botID)); err != nil {
+			log.Printf("bot %d 整理记忆失败: %v", botID, err)
+		}
 	}()
 	return nil
 }
@@ -134,11 +140,16 @@ const voPayloadLimit = 100
 
 // truncatePayload 按 rune 截断，否则 payload[:100] 会把汉字切成半个字。
 func truncatePayload(s string) string {
+	return truncate(s, voPayloadLimit)
+}
+
+// truncate 按 rune 截断后接省略号，避免把汉字切半个。
+func truncate(s string, n int) string {
 	r := []rune(s)
-	if len(r) <= voPayloadLimit {
+	if len(r) <= n {
 		return s
 	}
-	return string(r[:voPayloadLimit]) + "…"
+	return string(r[:n]) + "…"
 }
 
 // displayPayload 决定一次事件在前端气泡里显示什么，和 LoadPrompts 里的 rowToPrompt 保持一致。
@@ -159,6 +170,24 @@ func displayPayload(ev core.ChatEvent) string {
 	} else {
 		return truncatePayload(s)
 	}
+}
+
+// transcript 把最近的对话压成纯文本给记忆整理任务。
+// 单条截断，跳过 system 和空内容：一份工具输出可能几十 KB，
+// 不截断的话这次整理比对话本身还贵。
+func (sv *BotService) transcript(ctx context.Context, botID int64) string {
+	rows, err := sv.repo.ListHistory(ctx, botID, 20)
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, row := range rows {
+		if row.Role == RoleSystem || strings.TrimSpace(row.Content) == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "%s: %s\n", row.Role, truncate(row.Content, 500))
+	}
+	return b.String()
 }
 
 // LoadPrompts 一次拿两样东西：

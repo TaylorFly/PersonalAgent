@@ -17,7 +17,8 @@ const (
 	EventAnswer     EventType = "answer"      // 最终回答
 	EventError      EventType = "error"
 
-	EventUser EventType = "user" // 用户
+	EventUser   EventType = "user"   // 用户
+	EventMemory EventType = "memory" // 记忆更新完成的一个信号
 )
 
 type ChatEvent struct {

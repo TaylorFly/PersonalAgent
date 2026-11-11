@@ -30,6 +30,9 @@ func NewAgent(c *Credential) *Agent {
 	client := openai.NewClient(
 		option.WithBaseURL(c.BaseUrl),
 		option.WithAPIKey(c.ApiKey),
+		// opencode zen 这类网关要求带会话 id，缺了直接 400 MissingSessionID。
+		// 进程级随机串就够：它只是路由提示，不参与鉴权。
+		option.WithHeader("x-opencode-session", newSessionID()),
 	)
 	return &Agent{c, &client}
 }

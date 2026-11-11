@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"log"
 	"os"
@@ -31,4 +33,11 @@ func NewCredential() (*Credential, error) {
 	baseUrl := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
 	apiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 	return &Credential{BaseUrl: baseUrl, ApiKey: apiKey, Model: model}, nil
+}
+
+// newSessionID 给网关用的进程级随机 id。
+func newSessionID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }

@@ -167,6 +167,53 @@ echo "已%s，共 $(wc -c < "$f") 字节"
 	return strings.TrimSpace(res.Stdout), nil
 }
 
+// ---------- edit_file ----------
+
+type EditFileArgs struct {
+	Path    string `json:"path" jsonschema:"required" jsonschema_description:"文件路径（相对 /workspace）"`
+	OldText string `json:"old_text" jsonschema:"required" jsonschema_description:"要被替换的原文，必须在文件里唯一出现"`
+	NewText string `json:"new_text" jsonschema:"required" jsonschema_description:"替换后的内容，传空串等于删掉这段"`
+}
+
+// EditFile 替换文件里唯一出现的一段文本。比 write_file 安全：模型不需要
+// 重写整个文件，也就不会在重写时忘掉别的条目。
+func (f *FileTools) EditFile(ctx context.Context, in EditFileArgs) (string, error) {
+	if in.OldText == "" {
+		return "", fmt.Errorf("old_text 不能为空；整篇重写请用 write_file")
+	}
+	rel, err := f.resolve(in.Path)
+	if err != nil {
+		return "", err
+	}
+
+	script := fmt.Sprintf(`
+f=%s
+[ -e "$f" ] || { echo "ERR: 文件不存在: %s"; exit 0; }
+[ -d "$f" ] && { echo "ERR: %s 是目录"; exit 0; }
+[ "$(wc -c < "$f")" -gt %d ] && { echo "ERR: 文件超过 1MB，不支持编辑"; exit 0; }
+cat -- "$f"
+`, sandbox.Quote("./"+rel), rel, rel, maxReadSize)
+
+	original, err := f.run(ctx, script)
+	if err != nil {
+		return "", err
+	}
+
+	switch n := strings.Count(original, in.OldText); n {
+	case 0:
+		return "", fmt.Errorf("old_text 在 %s 里找不到，先用 read_file 确认原文", rel)
+	case 1:
+	default:
+		return "", fmt.Errorf("old_text 在 %s 里出现了 %d 次，把上下文写长一点保证唯一", rel, n)
+	}
+
+	updated := strings.Replace(original, in.OldText, in.NewText, 1)
+	if _, err := f.WriteFile(ctx, WriteFileArgs{Path: in.Path, Content: updated}); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("已修改 %s", rel), nil
+}
+
 // ---------- list_dir ----------
 
 type ListDirArgs struct {
