@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 
 	"gorm.io/gorm"
 )
@@ -16,6 +17,16 @@ func NewBotRepository(db *gorm.DB) *BotRepository {
 
 func (repo *BotRepository) CreateBot(ctx context.Context, bot *Bot) error {
 	return repo.db.WithContext(ctx).Create(bot).Error
+}
+
+// GetBot 取一条 bot。StartAgent 需要它的 system_prompt 和 model。
+func (repo *BotRepository) GetBot(ctx context.Context, botID int64) (*Bot, error) {
+	var b Bot
+	err := repo.db.WithContext(ctx).First(&b, botID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrBotNotFound
+	}
+	return &b, err
 }
 
 func (repo *BotRepository) ListBots(ctx context.Context, userID int64) ([]*Bot, error) {

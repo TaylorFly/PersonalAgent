@@ -31,6 +31,7 @@ func (sv *BotService) CreateBot(ctx context.Context, userID int64, botName strin
 	var bot Bot
 	bot.UserID = userID
 	bot.Name = botName
+	bot.SystemPrompt = agent.SystemPrompt // 所有 bot 共用同一句，不接受外部传入
 	err := sv.repo.CreateBot(ctx, &bot)
 	return &bot, err
 }
@@ -44,6 +45,11 @@ func (sv *BotService) RemoveBot(ctx context.Context, botID int64) error {
 }
 
 func (sv *BotService) StartAgent(ctx context.Context, botID int64, userPrompt string) error {
+	// 先确认 bot 存在，别为一个不存在的 id 去起容器
+	if _, err := sv.repo.GetBot(ctx, botID); err != nil {
+		return err
+	}
+
 	box, err := sandbox.Start(ctx, strconv.FormatUint(uint64(botID), 10), agent.MemorySeed())
 	if err != nil {
 		return errors.New("启动沙箱失败")
@@ -63,15 +69,15 @@ func (sv *BotService) StartAgent(ctx context.Context, botID int64, userPrompt st
 	go func() {
 		defer box.Close()
 
-		_, prompts, err := sv.LoadPrompts(ctx, botID, -1)
+		_, history, err := sv.LoadPrompts(ctx, botID, -1)
 		if err != nil {
-			log.Printf("load prompt error: %s", err.Error())
+			log.Printf("bot %d 加载历史失败: %v", botID, err)
 			return
 		}
 
 		runSpec := agent.RunSpec{
 			BotID:   botID,
-			Prompts: prompts,
+			Prompts: buildPrompts(box.Workspace(), userPrompt, history),
 			Reg:     reg,
 		}
 
@@ -190,6 +196,37 @@ func (sv *BotService) transcript(ctx context.Context, botID int64) string {
 	return b.String()
 }
 
+// buildPrompts 组装一次请求的 messages：
+//
+//	[稳定的一句话 system][历史][记忆块 system][这次的问题]
+//
+// 记忆块每轮现读、现拼、不落库：历史部分是纯追加的缓存前缀，
+// 变化的只有末尾那一小块。
+func buildPrompts(workspace, question string, history []agent.Prompt) []agent.Prompt {
+	// history 的最后一条就是刚存进 chat_history 的这次提问，尾部会单独放，这里摘掉
+	if n := len(history); n > 0 {
+		history = history[:n-1]
+	}
+
+	prompts := make([]agent.Prompt, 0, len(history)+3)
+	prompts = append(prompts, openai.SystemMessage(agent.SystemPrompt))
+
+	// 历史里万一混进 system 行（旧数据、手工插入），这里必须丢掉：
+	// system 只由 slot 0 和下面的记忆块提供，多一份就是互相打架的指令。
+	for _, p := range history {
+		if p.OfSystem != nil {
+			continue
+		}
+		prompts = append(prompts, p)
+	}
+
+	soul, memoryEntries, userEntries := agent.ReadMemory(workspace)
+	if block := agent.BuildMemoryBlock(soul, memoryEntries, userEntries); block != "" {
+		prompts = append(prompts, openai.SystemMessage(block))
+	}
+	return append(prompts, openai.UserMessage(question))
+}
+
 // LoadPrompts 一次拿两样东西：
 //   - vos：给前端还原聊天记录的事件列表，payload 已截断（和实时推流同一个形状）
 //   - prompts：给模型的完整上下文，内容不截断，tool_calls / tool_call_id 原样还原
@@ -229,9 +266,6 @@ func rowToPrompt(row ChatHistory) (*core.ChatEventVO, agent.Prompt, error) {
 	case RoleUser:
 		vo := core.ChatEventVO{Type: core.EventUser, Payload: truncatePayload(row.Content)}
 		return &vo, openai.UserMessage(row.Content), nil
-	case RoleSystem:
-		// system 是给模型的，不占聊天记录
-		return nil, openai.SystemMessage(row.Content), nil
 	case RoleTool:
 		var payload struct {
 			ToolCallID string `json:"tool_call_id"`
