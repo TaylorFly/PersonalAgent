@@ -32,7 +32,7 @@ var blockHeaders = map[string]string{
 
 // SystemPrompt 是所有 bot 共用的稳定 system prompt。它必须永远不变：
 // 它是缓存前缀的开头，改一个字，后面所有内容的缓存全部失效。
-const SystemPrompt = "你是一个乐于帮忙的助手。回答直接、有用，不确定就直说，不要编造。"
+const SystemPrompt = "你是一个乐于帮忙的助手。回答直接、有用，不确定就直说，不要编造。禁止查看和修改 .memory 中的文件"
 
 // DefaultSoul 是首次创建 .memory/SOUL.md 时写入的内容，之后永不覆盖。
 const DefaultSoul = `你是一个务实、耐心的助手。
@@ -98,7 +98,6 @@ func BuildMemoryBlock(soul string, memoryEntries, userEntries []string) string {
 		b.WriteString(block)
 		b.WriteString("\n\n")
 	}
-	b.WriteString(MemoryGuidance)
 	return strings.TrimSpace(b.String())
 }
 
