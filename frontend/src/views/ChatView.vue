@@ -32,6 +32,22 @@ const creating = ref(false)
 
 const messages = computed(() => active.value?.messages ?? [])
 
+// 2026-11-12 20:55
+const when = (ts = Date.now()) => {
+  const d = new Date(ts)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+// 只有最后一条 agent 回复显示时间，前面的一律不显示
+const lastAssistantId = computed(() => {
+  const list = messages.value
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].role === 'assistant') return list[i].id
+  }
+  return ''
+})
+
 onMounted(loadSessions)
 
 const ideas = ['解释 agent.go 里的工具循环', '统计仓库里各种文件的行数', '跑 go test 并总结失败用例']
@@ -139,9 +155,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
           <ol v-else class="msgs" aria-live="polite">
             <li v-for="m in messages" :key="m.id" class="msg" :class="`msg--${m.role}`">
               <BrandMark v-if="m.role === 'assistant'" />
-              <!-- markdown 已经过 DOMPurify，见 lib/markdown.js -->
-              <div v-if="m.role === 'assistant'" class="md" v-html="renderMarkdown(m.content)" />
-              <p v-else>{{ m.content }}</p>
+              <div class="body">
+                <!-- markdown 已经过 DOMPurify，见 lib/markdown.js -->
+                <div v-if="m.role === 'assistant'" class="md" v-html="renderMarkdown(m.content)" />
+                <p v-else>{{ m.content }}</p>
+                <time
+                  v-if="m.role === 'user' || m.id === lastAssistantId"
+                  class="at"
+                  :datetime="new Date(m.at).toISOString()"
+                >{{ when(m.at) }}</time>
+              </div>
             </li>
             <li v-if="pending" class="msg msg--assistant dots" aria-label="正在处理">
               <span /><span /><span />
@@ -348,6 +371,21 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
   display: flex;
   gap: 10px;
   animation: rise 240ms var(--ease) both;
+}
+.msg .body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.msg--user .body {
+  align-items: flex-end;
+}
+.msg .at {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .msg p {
   white-space: pre-wrap;

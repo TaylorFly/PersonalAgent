@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"sync"
+	"time"
 
 	"github.com/openai/openai-go/v3"
 )
@@ -36,6 +37,7 @@ type ChatEventVO struct {
 	Type    EventType `json:"type"`
 	BotID   int64     `json:"bot_id"`
 	Payload string    `json:"payload"`
+	At      time.Time `json:"at"`
 }
 
 func NewToolCall(toolCall openai.ChatCompletionMessageToolCallUnion, botID int64) ChatEvent {

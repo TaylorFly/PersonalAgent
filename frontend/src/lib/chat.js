@@ -104,6 +104,7 @@ export async function loadHistory(id) {
     id: newId(),
     role: vo.type === 'user' ? 'user' : vo.type in mark ? 'tool' : 'assistant',
     content: (mark[vo.type] || '') + (vo.payload || '（空）'),
+    at: Date.parse(vo.at) || Date.now(),
   }))
 }
 
@@ -131,8 +132,8 @@ export function reset() {
 // 工具输出可能是整份文件，气泡里只显示开头
 const short = (s = '', n = 400) => (s.length > n ? s.slice(0, n) + '…' : s)
 
-function addMessage(session, role, content) {
-  session.messages.push({ id: newId(), role, content })
+function addMessage(session, role, content, at = Date.now()) {
+  session.messages.push({ id: newId(), role, content, at })
   session.at = Date.now()
   // 返回数组里的元素（响应式代理），直接改原始对象不会触发重新渲染
   return session.messages[session.messages.length - 1]
@@ -169,7 +170,10 @@ export async function send(text) {
       content,
       (ev) => {
         const p = ev.payload
-        if (ev.type === 'answer') fill(p || '（空回复）')
+        if (ev.type === 'answer') {
+          fill(p || '（空回复）')
+          reply.at = Date.parse(ev.at) || Date.now() // 后端给的"回答完成"时间
+        }
         else if (ev.type === 'error') fill(`出错了：${p}`)
         else if (ev.type === 'tool_call') addMessage(session, 'tool', `→ ${short(p)}`)
         else if (ev.type === 'tool_result') addMessage(session, 'tool', `← ${short(p)}`)

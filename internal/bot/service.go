@@ -8,6 +8,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	"gin-learn/internal/agent"
 	"gin-learn/internal/agent/core"
@@ -95,7 +96,7 @@ func (sv *BotService) StartAgent(ctx context.Context, botID int64, userPrompt st
 
 // SendMessage 把一次 agent 事件推给前端，并落进 chat_history。
 func (sv *BotService) SendMessage(ctx context.Context, botID int64, ev core.ChatEvent) {
-	vo := core.ChatEventVO{Type: ev.Type, BotID: botID, Payload: displayPayload(ev)}
+	vo := core.ChatEventVO{Type: ev.Type, BotID: botID, Payload: displayPayload(ev), At: time.Now()}
 	sv.bus.Publish(ev.BotID, vo)
 
 	chatHistory := ChatHistory{BotID: botID}
@@ -252,6 +253,7 @@ func (sv *BotService) LoadPrompts(ctx context.Context, botID int64, limit int) (
 		}
 		if vo != nil { // system 消息不显示在聊天记录里
 			vo.BotID = botID
+			vo.At = row.CreatedAt
 			vos = append(vos, *vo)
 		}
 		prompts = append(prompts, prompt)
