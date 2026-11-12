@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import BrandMark from '../components/BrandMark.vue'
 import ChatSidebar from '../components/ChatSidebar.vue'
 import { auth } from '../api'
+import { renderMarkdown } from '../lib/markdown'
 import {
   active,
   activeId,
@@ -138,7 +139,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
           <ol v-else class="msgs" aria-live="polite">
             <li v-for="m in messages" :key="m.id" class="msg" :class="`msg--${m.role}`">
               <BrandMark v-if="m.role === 'assistant'" />
-              <p>{{ m.content }}</p>
+              <!-- markdown 已经过 DOMPurify，见 lib/markdown.js -->
+              <div v-if="m.role === 'assistant'" class="md" v-html="renderMarkdown(m.content)" />
+              <p v-else>{{ m.content }}</p>
             </li>
             <li v-if="pending" class="msg msg--assistant dots" aria-label="正在处理">
               <span /><span /><span />
@@ -379,6 +382,89 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
   padding: 9px 14px;
   border-radius: 14px;
   background: var(--panel-2);
+}
+
+.md {
+  font-size: 15px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.md :deep(p) {
+  margin: 0 0 10px;
+}
+.md :deep(p:last-child),
+.md :deep(> *:last-child) {
+  margin-bottom: 0;
+}
+.md :deep(ul),
+.md :deep(ol) {
+  margin: 0 0 10px;
+  padding-left: 22px;
+}
+.md :deep(li) {
+  margin: 2px 0;
+}
+.md :deep(li > p) {
+  margin: 0;
+}
+.md :deep(code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--panel-2);
+}
+.md :deep(pre) {
+  margin: 0 0 10px;
+  padding: 12px 14px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.md :deep(pre code) {
+  padding: 0;
+  background: none;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.md :deep(blockquote) {
+  margin: 0 0 10px;
+  padding-left: 12px;
+  border-left: 2px solid var(--line);
+  color: var(--dim);
+}
+.md :deep(table) {
+  margin: 0 0 10px;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+.md :deep(th),
+.md :deep(td) {
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+.md :deep(th) {
+  background: var(--panel);
+  font-weight: 600;
+}
+.md :deep(a) {
+  color: var(--text);
+  text-underline-offset: 2px;
+}
+.md :deep(h1),
+.md :deep(h2),
+.md :deep(h3),
+.md :deep(h4) {
+  margin: 16px 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.md :deep(hr) {
+  margin: 14px 0;
+  border: none;
+  border-top: 1px solid var(--line);
 }
 
 .dots span {
