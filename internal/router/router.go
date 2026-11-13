@@ -36,7 +36,9 @@ func NewRouter(deps *Deps) *gin.Engine {
 		bot.GET("/list_bots", deps.Bot.ListBots)
 		bot.GET("/remove", deps.Bot.RemoveBot)
 		bot.GET("/history", deps.Bot.History)
-		bot.GET("/stream", deps.Bot.Stream)
+		bot.GET("/stream", deps.Bot.Stream) // 只订阅，不触发 agent
+		bot.POST("/send", deps.Bot.Send)
+		bot.POST("/stop", deps.Bot.Stop) // 如果当前对话还在继续，stop结束之
 	}
 
 	return r

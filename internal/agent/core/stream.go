@@ -37,6 +37,7 @@ type ChatEventVO struct {
 	Type    EventType `json:"type"`
 	BotID   int64     `json:"bot_id"`
 	Payload string    `json:"payload"`
+	Source  string    `json:"source,omitempty"` // user | cron（历史里区分谁触发的）
 	At      time.Time `json:"at"`
 }
 
@@ -51,10 +52,6 @@ func NewError(err error, botID int64) ChatEvent {
 }
 func NewAnswer(content string, botID int64) ChatEvent {
 	return ChatEvent{Type: EventAnswer, Answer: content, BotID: botID}
-}
-
-func (ev ChatEventVO) IsFinal() bool {
-	return ev.Type == EventAnswer || ev.Type == EventError
 }
 
 func ToolResultOf(msg openai.ChatCompletionMessageParamUnion) (content, toolCallID string) {
@@ -81,18 +78,17 @@ func NewEventBus() *EventBus {
 	return &EventBus{subs: make(map[int64]map[chan ChatEventVO]struct{})}
 }
 
+// Subscribe 订阅一个 bot 的事件。断线重连不补发：前端会重新拉一次 /history。
 func (bus *EventBus) Subscribe(botID int64) (chan ChatEventVO, func()) {
 	ch := make(chan ChatEventVO, 64)
-	bus.mu.Lock()
 
+	bus.mu.Lock()
 	if bus.subs[botID] == nil {
 		bus.subs[botID] = map[chan ChatEventVO]struct{}{}
 	}
 	bus.subs[botID][ch] = struct{}{}
-
 	bus.mu.Unlock()
 
-	// cancel 从 subs 中移除这个channel并关闭
 	return ch, func() {
 		bus.mu.Lock()
 		delete(bus.subs[botID], ch)
@@ -105,11 +101,11 @@ func (bus *EventBus) Publish(botID int64, ev ChatEventVO) {
 	bus.mu.Lock()
 	defer bus.mu.Unlock()
 
-	// 向多个订阅的客户端发送该消息
+	// 向多个订阅该channel的客户端发送
 	for ch := range bus.subs[botID] {
 		select {
 		case ch <- ev:
-		default:
+		default: // 慢客户端：丢弃，重连后会重新拉历史
 		}
 	}
 }

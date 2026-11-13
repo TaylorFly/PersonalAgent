@@ -12,6 +12,7 @@ import (
 
 	"gin-learn/internal/agent"
 	"gin-learn/internal/agent/core"
+	"gin-learn/internal/agent/queue"
 	"gin-learn/internal/agent/sandbox"
 	"gin-learn/internal/agent/tools"
 
@@ -22,10 +23,16 @@ type BotService struct {
 	repo  *BotRepository
 	agent *agent.Agent
 	bus   *core.EventBus
+	queue *queue.Queue
 }
 
+// 全局同时跑几个 bot；单个 bot 内部因为队列本身就是串行的。
+const runConcurrency = 4
+
 func NewBotService(repo *BotRepository, agent *agent.Agent, bus *core.EventBus) *BotService {
-	return &BotService{repo: repo, agent: agent, bus: bus}
+	sv := &BotService{repo: repo, agent: agent, bus: bus}
+	sv.queue = queue.New(runConcurrency, sv.RunJob)
+	return sv
 }
 
 func (sv *BotService) CreateBot(ctx context.Context, userID int64, botName string) (*Bot, error) {
@@ -45,61 +52,92 @@ func (sv *BotService) RemoveBot(ctx context.Context, botID int64) error {
 	return sv.repo.RemoveBot(ctx, botID)
 }
 
-func (sv *BotService) StartAgent(ctx context.Context, botID int64, userPrompt string) error {
-	// 先确认 bot 存在，别为一个不存在的 id 去起容器
+func (sv *BotService) SendMessage(ctx context.Context, userID, botID int64, source, prompt string) error {
 	if _, err := sv.repo.GetBot(ctx, botID); err != nil {
 		return err
 	}
+	// 将该消息放入队列中
+	return sv.enqueue(ctx, queue.Job{BotID: botID, UserID: userID, Source: source, Content: prompt})
+}
 
-	box, err := sandbox.Start(ctx, strconv.FormatUint(uint64(botID), 10), agent.MemorySeed())
-	if err != nil {
-		return errors.New("启动沙箱失败")
+func (sv *BotService) enqueue(ctx context.Context, job queue.Job) error {
+	row := ChatHistory{BotID: job.BotID, Role: RoleUser, Source: job.Source, Content: job.Content}
+	// DB中新增该用户消息
+	if err := sv.repo.AppendHistory(ctx, &row); err != nil {
+		return ErrAppendChatHistory
 	}
-
-	// 保存用户消息
-	{
-		chatHistory := ChatHistory{
-			BotID:   botID,
-			Role:    "user",
-			Content: userPrompt,
-		}
-		sv.repo.AppendHistory(ctx, &chatHistory)
+	// 队列中新增该job,agent会从后台取
+	if err := sv.queue.Push(job); err != nil {
+		// 如果入队失败，则从db中删除
+		sv.repo.DeleteHistory(ctx, row.ID)
+		return err
 	}
-
-	reg := tools.NewSandboxRegistry(box)
-	go func() {
-		defer box.Close()
-
-		_, history, err := sv.LoadPrompts(ctx, botID, -1)
-		if err != nil {
-			log.Printf("bot %d 加载历史失败: %v", botID, err)
-			return
-		}
-
-		runSpec := agent.RunSpec{
-			BotID:   botID,
-			Prompts: buildPrompts(box.Workspace(), userPrompt, history),
-			Reg:     reg,
-		}
-
-		sv.agent.Run(ctx, runSpec, func(ce core.ChatEvent) {
-			sv.SendMessage(ctx, botID, ce)
-		})
-
-		// 对话结束：让 agent 自己判断要不要记点什么（失败只记日志，不影响对话）
-		if err := sv.agent.RefineMemory(ctx, reg, botID, sv.transcript(ctx, botID)); err != nil {
-			log.Printf("bot %d 整理记忆失败: %v", botID, err)
-		}
-	}()
 	return nil
 }
 
-// SendMessage 把一次 agent 事件推给前端，并落进 chat_history。
-func (sv *BotService) SendMessage(ctx context.Context, botID int64, ev core.ChatEvent) {
-	vo := core.ChatEventVO{Type: ev.Type, BotID: botID, Payload: displayPayload(ev), At: time.Now()}
+// 任务队列的回调函数
+// 初始化Service的时候就设置队列的run为这个方法，从lane中取job，执行job的就是这个方法
+func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+
+	// 如果该消息是定时任务产生的，将该消息push到前端，保存到db中
+	if job.Source == SourceCron {
+		sv.publish(ctx, core.ChatEvent{Type: core.EventUser, Answer: job.Content, BotID: job.BotID})
+	}
+
+	// 创建/打开 sandbox，传入默认的三个Memory
+	box, err := sandbox.Start(ctx, strconv.FormatUint(uint64(job.BotID), 10), agent.MemorySeed())
+	if err != nil {
+		log.Printf("bot %d 启动沙箱失败: %v", job.BotID, err)
+		sv.publish(ctx, core.NewError(errors.New("启动沙箱失败"), job.BotID))
+		return
+	}
+	defer box.Close()
+
+	// 加载对话历史
+	_, history, err := sv.LoadPrompts(ctx, job.BotID, -1)
+	if err != nil {
+		log.Printf("bot %d 加载历史失败: %v", job.BotID, err)
+		sv.publish(ctx, core.NewError(errors.New("加载历史失败"), job.BotID))
+		return
+	}
+
+	// tools
+	reg := tools.NewSandboxRegistry(box)
+
+	// tools中加一个reminder工具
+	sv.RegisterRemind(job.BotID, reg) // 用户说"提醒我…"时 agent 自己排一条
+	sv.agent.Run(ctx, agent.RunSpec{
+		BotID:   job.BotID,
+		Prompts: buildPrompts(box.Workspace(), job.Content, history),
+		Reg:     reg,
+	}, func(ce core.ChatEvent) {
+		// 用户点了"停止"或超时：别把 context canceled 这种原始错误甩给前端
+		if ce.Type == core.EventError && ctx.Err() != nil {
+			ce = core.NewError(errors.New("已停止"), job.BotID)
+		}
+		sv.publish(ctx, ce)
+	})
+
+	// 对话结束：让 agent 自己判断要不要记点什么（失败只记日志，不影响对话）。
+	// 留在 worker 里是为了和对话串行——两个 run 同时改记忆文件会互相覆盖。
+	// 代价是下一个任务要多等十几秒，先接受。
+	if err := sv.agent.RefineMemory(ctx, reg, job.BotID, sv.transcript(ctx, job.BotID)); err != nil {
+		log.Printf("bot %d 整理记忆失败: %v", job.BotID, err)
+	}
+}
+
+// Stop 掐断正在跑的那条（排队中的不动）。
+func (sv *BotService) Stop(botID int64) { sv.queue.Cancel(botID) }
+
+// SendMessage 把一次 agent 事件推给前端，并落进 chat_history。，并落进 chat_history。
+func (sv *BotService) publish(ctx context.Context, ev core.ChatEvent) {
+	vo := core.ChatEventVO{Type: ev.Type, BotID: ev.BotID, Payload: displayPayload(ev), At: time.Now()}
 	sv.bus.Publish(ev.BotID, vo)
 
-	chatHistory := ChatHistory{BotID: botID}
+	botID := ev.BotID
+	chatHistory := ChatHistory{BotID: botID, Source: SourceUser}
 	switch ev.Type {
 	case core.EventToolCall:
 		chatHistory.Role = RoleAssistant
@@ -167,7 +205,7 @@ func displayPayload(ev core.ChatEvent) string {
 		s = ev.ToolCall.Function.Name + ": " + ev.ToolCall.Function.Arguments
 	case core.EventToolResult:
 		s, _ = core.ToolResultOf(ev.ToolResult)
-	case core.EventAnswer:
+	case core.EventAnswer, core.EventUser:
 		s = ev.Answer
 	case core.EventError:
 		s = ev.Error
@@ -225,7 +263,18 @@ func buildPrompts(workspace, question string, history []agent.Prompt) []agent.Pr
 	if block := agent.BuildMemoryBlock(soul, memoryEntries, userEntries); block != "" {
 		prompts = append(prompts, openai.SystemMessage(block))
 	}
+
+	// 当前时间也要给模型：它得自己算"明天九点"是几号。
+	// 这条每分钟都在变，所以放尾部——塞进缓存前缀里等于每轮都让缓存失效。
+	prompts = append(prompts, openai.SystemMessage("当前时间："+nowLine()))
 	return append(prompts, openai.UserMessage(question))
+}
+
+// nowLine 给模型看的当前时间，带星期和时区。
+func nowLine() string {
+	now := time.Now()
+	week := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}[now.Weekday()]
+	return now.Format("2006-01-02 15:04") + " " + week + " " + now.Format("Z07:00")
 }
 
 // LoadPrompts 一次拿两样东西：
@@ -253,6 +302,7 @@ func (sv *BotService) LoadPrompts(ctx context.Context, botID int64, limit int) (
 		}
 		if vo != nil { // system 消息不显示在聊天记录里
 			vo.BotID = botID
+			vo.Source = row.Source
 			vo.At = row.CreatedAt
 			vos = append(vos, *vo)
 		}

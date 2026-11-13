@@ -28,15 +28,6 @@ func (h *UserHandler) GetByID(c *gin.Context) {
 	c.JSON(200, user)
 }
 
-func (h *UserHandler) GetAll(c *gin.Context) {
-	users, err := h.s.GetAll(c.Request.Context())
-	if err != nil {
-		c.JSON(400, gin.H{"error": err.Error()})
-		return
-	}
-	c.JSON(200, users)
-}
-
 func (h *UserHandler) Register(c *gin.Context) {
 	var req UserRegisterRequest
 	if err := c.ShouldBind(&req); err != nil {

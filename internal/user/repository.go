@@ -36,9 +36,3 @@ func (r *UserRepository) GetByAccount(ctx context.Context, account string) (*Use
 	err := r.db.WithContext(ctx).First(&user, "account = ?", account).Error
 	return &user, err
 }
-
-func (r *UserRepository) GetAll(ctx context.Context) ([]User, error) {
-	var users []User
-	err := r.db.WithContext(ctx).Find(&users).Error
-	return users, err
-}

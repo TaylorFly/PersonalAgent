@@ -1,30 +1,28 @@
-// 会话 = 后端的一条 bot（列表来自 /api/bot/list_bots），消息本身还只存 localStorage。
-import { computed, ref, watch } from 'vue'
+// 会话 = 后端的一条 bot，消息全部来自后端：
+//   1) 打开会话时 GET /bot/history
+//   2) 一条常驻的 SSE（/bot/stream），用户消息、定时任务的结果都从这里推过来
+// 本地不缓存任何东西（只有登录 token 在 localStorage），方便调试后端。
+// 发消息只是 POST /bot/send 入队，agent 在服务端队列里跑。
+import { computed, ref } from 'vue'
 import { api } from '../api'
 import router from '../router'
 
-const KEY = 'agent.chat'
-let inflight = null // 当前这条流，logout / 重新发送时掐断
-const load = () => {
-  try {
-    return JSON.parse(localStorage.getItem(KEY) || '[]')
-  } catch {
-    return []
-  }
-}
+// 老版本把整段对话缓存进 localStorage，现在一律以后端为准，进来顺手清掉
+localStorage.removeItem('agent.chat')
 
-export const sessions = ref(load())
-export const activeId = ref(sessions.value[0]?.id || '')
-export const pending = ref(false)
+export const sessions = ref([])
+export const activeId = ref('')
 export const notice = ref('')
 
 export const active = computed(
   () => sessions.value.find((s) => s.id === activeId.value) || null,
 )
 
-watch(sessions, () => localStorage.setItem(KEY, JSON.stringify(sessions.value)), { deep: true })
+export const pending = computed(() => !!active.value?.pending)
 
 const newId = () => crypto.randomUUID()
+
+const streams = new Map() // sessionId -> AbortController
 
 function fail(err, prefix) {
   if (err.status === 401) {
@@ -34,7 +32,7 @@ function fail(err, prefix) {
   notice.value = `${prefix}：${err.message}`
 }
 
-// 登录后拉一次 bot 列表；本地已有同 id 的会话保留其消息和标题
+// 登录后拉一次 bot 列表；一条 bot 就是一个会话
 export async function loadSessions() {
   let bots
   try {
@@ -43,26 +41,17 @@ export async function loadSessions() {
     fail(err, '加载列表失败')
     return
   }
-  const known = new Set(bots.map((b) => String(b.id)))
-  const prev = new Map(sessions.value.map((s) => [s.id, s]))
-  sessions.value = [
-    ...bots.map(
-      (b) =>
-        prev.get(String(b.id)) || {
-          id: String(b.id),
-          title: b.name || '新对话',
-          at: Date.now(),
-          messages: [],
-        },
-    ),
-    // 早期只有本地 id（UUID）的会话后端没有，原样留着，别丢历史
-    ...sessions.value.filter((s) => !known.has(s.id)),
-  ]
+  sessions.value = (bots || []).map((b) => ({
+    id: String(b.id),
+    title: b.name || '新对话',
+    at: Date.now(),
+    messages: [],
+  }))
   if (!sessions.value.some((s) => s.id === activeId.value)) {
     activeId.value = sessions.value[0]?.id || ''
   }
-  // 本地没有消息的会话，从后端拉一次记录
   await loadHistory(activeId.value)
+  openStream(active.value)
 }
 
 export async function createSession(title = '新对话') {
@@ -78,20 +67,22 @@ export async function createSession(title = '新对话') {
   }
   sessions.value.unshift({ id: String(res.id), title, at: Date.now(), messages: [] })
   activeId.value = sessions.value[0].id
+  openStream(active.value)
   return res.id
 }
 
 export async function selectSession(id) {
   activeId.value = id
   await loadHistory(id)
+  openStream(active.value)
 }
 
 // 从后端还原一条 bot 的聊天记录。payload 已在服务端截断，前端只负责上色。
-// 只在本地会话没有消息时拉：同一条 bot 的完整对话已经存 localStorage，不重复请求。
+// 断线重连也走这里：服务端不补发漏掉的事件，历史就是唯一权威。
 export async function loadHistory(id) {
   const session = sessions.value.find((s) => String(s.id) === String(id))
   // shortcut: 非数字 id 是早期遗留的纯本地会话，后端没有，跳过
-  if (!session || session.messages.length || !/^\d+$/.test(String(id))) return
+  if (!session || !/^\d+$/.test(String(id))) return
 
   let vos
   try {
@@ -104,11 +95,13 @@ export async function loadHistory(id) {
     id: newId(),
     role: vo.type === 'user' ? 'user' : vo.type in mark ? 'tool' : 'assistant',
     content: (mark[vo.type] || '') + (vo.payload || '（空）'),
+    source: vo.source,
     at: Date.parse(vo.at) || Date.now(),
   }))
 }
 
 export async function removeSession(id) {
+  closeStream(id)
   // shortcut: 只有数字 id 才是后端的 bot；早期 UUID 会话后端没有，只删本地
   if (/^\d+$/.test(id)) {
     try {
@@ -124,7 +117,7 @@ export async function removeSession(id) {
 }
 
 export function reset() {
-  inflight?.abort()
+  for (const id of [...streams.keys()]) closeStream(id)
   sessions.value = []
   activeId.value = ''
 }
@@ -132,11 +125,80 @@ export function reset() {
 // 工具输出可能是整份文件，气泡里只显示开头
 const short = (s = '', n = 400) => (s.length > n ? s.slice(0, n) + '…' : s)
 
-function addMessage(session, role, content, at = Date.now()) {
-  session.messages.push({ id: newId(), role, content, at })
+function addMessage(session, role, content, at = Date.now(), source) {
+  session.messages.push({ id: newId(), role, content, at, source })
   session.at = Date.now()
   // 返回数组里的元素（响应式代理），直接改原始对象不会触发重新渲染
   return session.messages[session.messages.length - 1]
+}
+
+// 一条常驻的事件流。切会话、登出才断；断了重连，缺口用 /history 补。
+async function openStream(session) {
+  if (!session || streams.has(session.id) || !/^\d+$/.test(String(session.id))) return
+
+  const ctrl = new AbortController()
+  streams.set(session.id, ctrl)
+
+  try {
+    while (!ctrl.signal.aborted) {
+      try {
+        await api.stream(session.id, (ev) => applyEvent(session, ev), ctrl.signal)
+      } catch (err) {
+        if (err.name === 'AbortError' || ctrl.signal.aborted) return
+        if (err.status === 401) {
+          router.replace('/login')
+          return
+        }
+        notice.value = '连接断开，正在重连…'
+      }
+      if (ctrl.signal.aborted) return
+
+      // 服务端不补发漏掉的事件：重连后直接以 /history 为准，简单且不会错
+      await loadHistory(session.id)
+      session.pending = false
+      // 后端重启、网关超时都会让流结束，等一会儿再连，别打爆后端
+      await new Promise((r) => setTimeout(r, 2000))
+    }
+  } finally {
+    streams.delete(session.id)
+  }
+}
+
+function closeStream(id) {
+  const ctrl = streams.get(id)
+  if (!ctrl) return
+  ctrl.abort()
+  streams.delete(id)
+}
+
+// 服务端推来的一条事件 -> 界面上的一个气泡。
+// user 事件只有定时任务会产生：用户自己发的消息前端已经乐观插入了，不会再推一遍。
+function applyEvent(session, ev) {
+  notice.value = '' // 有事件说明连接是通的，清掉"正在重连"
+  const at = Date.parse(ev.at) || Date.now()
+  const p = ev.payload || ''
+
+  switch (ev.type) {
+    case 'answer':
+      addMessage(session, 'assistant', p || '（空回复）', at)
+      session.pending = false
+      break
+    case 'error':
+      addMessage(session, 'assistant', `出错了：${p}`, at)
+      session.pending = false
+      break
+    case 'tool_call':
+      session.pending = true
+      addMessage(session, 'tool', `→ ${short(p)}`, at)
+      break
+    case 'tool_result':
+      addMessage(session, 'tool', `← ${short(p)}`, at)
+      break
+    case 'user': // 定时任务的提问
+      session.pending = true
+      addMessage(session, 'user', p, at, ev.source)
+      break
+  }
 }
 
 export async function send(text) {
@@ -152,41 +214,28 @@ export async function send(text) {
   }
   const session = active.value // 一定要从数组里取，直接 push 到新对象不会触发响应式
   if (!session) return
+
   addMessage(session, 'user', content)
   if (session.messages.length === 1) session.title = content.slice(0, 20)
-
-  inflight?.abort()
-  inflight = new AbortController()
-  pending.value = true
-  let reply = null // 收到第一个事件才建气泡，跑工具期间只显示转圈
-  const fill = (c) => {
-    if (!reply) reply = addMessage(session, 'assistant', c)
-    else reply.content = c
-  }
+  session.pending = true
+  openStream(session) // 第一次发言时保证流是连着的
 
   try {
-    await api.streamAgent(
-      session.id,
-      content,
-      (ev) => {
-        const p = ev.payload
-        if (ev.type === 'answer') {
-          fill(p || '（空回复）')
-          reply.at = Date.parse(ev.at) || Date.now() // 后端给的"回答完成"时间
-        }
-        else if (ev.type === 'error') fill(`出错了：${p}`)
-        else if (ev.type === 'tool_call') addMessage(session, 'tool', `→ ${short(p)}`)
-        else if (ev.type === 'tool_result') addMessage(session, 'tool', `← ${short(p)}`)
-      },
-      inflight.signal,
-    )
+    await api.sendMessage(session.id, content)
     notice.value = ''
-    if (!reply) fill('（没有返回内容）')
   } catch (err) {
-    if (err.name === 'AbortError') return
+    session.pending = false
     if (err.status === 401) router.replace('/login')
-    else fill(`出错了：${err.message}`)
-  } finally {
-    pending.value = false
+    else fail(err, '发送失败')
+  }
+}
+
+// 停下正在跑的那条（排队中的不动）
+export async function stop() {
+  if (!active.value) return
+  try {
+    await api.bots.stop(active.value.id)
+  } catch (err) {
+    fail(err, '停止失败')
   }
 }

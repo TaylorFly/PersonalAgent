@@ -17,6 +17,7 @@ import {
   selectSession,
   send,
   sessions,
+  stop,
 } from '../lib/chat'
 
 const router = useRouter()
@@ -33,8 +34,8 @@ const creating = ref(false)
 const messages = computed(() => active.value?.messages ?? [])
 
 // 2026-11-12 20:55
-const when = (ts = Date.now()) => {
-  const d = new Date(ts)
+const when = (ts) => {
+  const d = new Date(typeof ts === 'number' && !Number.isNaN(ts) ? ts : Date.now())
   const pad = (n) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
@@ -156,13 +157,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
             <li v-for="m in messages" :key="m.id" class="msg" :class="`msg--${m.role}`">
               <BrandMark v-if="m.role === 'assistant'" />
               <div class="body">
+                <span v-if="m.role === 'user' && m.source === 'cron'" class="tag">定时任务</span>
                 <!-- markdown 已经过 DOMPurify，见 lib/markdown.js -->
                 <div v-if="m.role === 'assistant'" class="md" v-html="renderMarkdown(m.content)" />
                 <p v-else>{{ m.content }}</p>
                 <time
                   v-if="m.role === 'user' || m.id === lastAssistantId"
                   class="at"
-                  :datetime="new Date(m.at).toISOString()"
+                  :datetime="new Date(m.at || Date.now()).toISOString()"
                 >{{ when(m.at) }}</time>
               </div>
             </li>
@@ -185,7 +187,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
             @input="onInput"
             @keydown="onKeydown"
           />
-          <button class="send" :disabled="!text.trim() || pending" aria-label="发送">
+          <button v-if="pending" type="button" class="send" aria-label="停止" @click="stop">
+            <svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" /></svg>
+          </button>
+          <button v-else class="send" :disabled="!text.trim()" aria-label="发送">
             <svg viewBox="0 0 24 24"><path d="M12 19V5m0 0-6 6m6-6 6 6" /></svg>
           </button>
         </form>
@@ -235,7 +240,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
 
 /* 原生 dialog：Esc、焦点陷阱、遮罩都不用自己写 */
 .dialog {
-  width: min(340px, calc(100vw - 32px));
+  width: min(390px, calc(100vw - 32px));
   padding: 20px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -380,6 +385,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
 }
 .msg--user .body {
   align-items: flex-end;
+}
+.tag {
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--line);
+  color: var(--muted);
+  font-size: 11px;
 }
 .msg .at {
   font-size: 11px;

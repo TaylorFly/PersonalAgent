@@ -21,10 +21,6 @@ func (s *UserService) GetByID(ctx context.Context, id int64) (User, error) {
 	return s.r.GetByID(ctx, id)
 }
 
-func (s *UserService) GetAll(ctx context.Context) ([]User, error) {
-	return s.r.GetAll(ctx)
-}
-
 func (s *UserService) Register(ctx context.Context, user *UserRegisterRequest) error {
 	account := user.Account
 	password := user.Password

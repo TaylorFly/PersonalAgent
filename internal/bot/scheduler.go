@@ -1,0 +1,81 @@
+package bot
+
+import (
+	"context"
+	"log"
+	"time"
+
+	"gin-learn/internal/agent/queue"
+
+	"github.com/robfig/cron/v3"
+)
+
+// tickEvery 是轮询间隔。cron 最小粒度是分钟，30 秒足够不迟到。
+const tickEvery = 30 * time.Second
+
+// Scheduler 每隔半分钟扫一次 bot_tasks，到点的任务推进 next_run_at 后塞进队列。
+//
+// 为什么不用 cron 库自带的 in-memory scheduler：那玩意重启就丢，而且以后多副本会重复跑。
+// next_run_at 落库 + CAS 推进，两种情况都安全。
+type Scheduler struct {
+	repo *BotRepository
+	svc  *BotService
+}
+
+func NewScheduler(repo *BotRepository, svc *BotService) *Scheduler {
+	return &Scheduler{repo: repo, svc: svc}
+}
+
+func (s *Scheduler) Run(ctx context.Context) {
+	ticker := time.NewTicker(tickEvery)
+	defer ticker.Stop()
+
+	s.Tick(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.Tick(ctx)
+		}
+	}
+}
+
+// 从db中扫描定时任务，看看是否有需要执行的cron任务
+func (s *Scheduler) Tick(ctx context.Context) {
+	now := time.Now()
+	tasks, err := s.repo.DueTasks(ctx, now, 20)
+	if err != nil {
+		log.Printf("扫描定时任务失败: %v", err)
+		return
+	}
+
+	for _, task := range tasks {
+		// 一次性提醒（cron 为空）：跑完就停用，不再推进
+		next, enabled := task.NextRunAt, false
+		if task.Cron != "" {
+			spec, err := cron.ParseStandard(task.Cron)
+			if err != nil {
+				log.Printf("任务 %d 的 cron %q 不合法，跳过: %v", task.ID, task.Cron, err)
+				continue
+			}
+			next, enabled = spec.Next(now), true
+		}
+
+		// 抢锁失败说明别的 tick/别的进程已经处理了这条
+		ok, err := s.repo.AdvanceTask(ctx, task.ID, task.NextRunAt, next, enabled)
+		if err != nil {
+			log.Printf("推进任务 %d 失败: %v", task.ID, err)
+			continue
+		}
+		if !ok {
+			continue
+		}
+
+		job := queue.Job{BotID: task.BotID, UserID: task.UserID, Source: SourceCron, Content: task.Prompt}
+		if err := s.svc.enqueue(ctx, job); err != nil {
+			// 队列满就算了，这一次跳过，等下一个周期
+			log.Printf("任务 %d 入队失败: %v", task.ID, err)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"gin-learn/internal/agent"
 	"gin-learn/internal/agent/core"
 	"gin-learn/internal/bot"
@@ -39,7 +40,11 @@ func main() {
 
 	botRepo := bot.NewBotRepository(db)
 	botService := bot.NewBotService(botRepo, agent, bus)
-	botHandler := bot.NewBotHandler(botService, agent, bus)
+	botHandler := bot.NewBotHandler(botService, bus)
+
+	// 定时任务：每 30 秒扫一次 bot_tasks，到点的塞进 bot 的队列
+	scheduler := bot.NewScheduler(botRepo, botService)
+	go scheduler.Run(context.Background())
 
 	routerDeps := router.Deps{
 		User:    userHandler,

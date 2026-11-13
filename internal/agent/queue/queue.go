@@ -1,0 +1,130 @@
+// Package queue 给每个 bot 一条串行队列。
+//
+// 用户消息和定时任务排同一条队，保证同一个 bot 任何时刻只有一个 agent 在跑：
+// 两个 run 交错写历史、互相覆盖记忆文件，是最难查的一类 bug。
+// 队列在内存里，所以一个进程就是唯一实例（多副本要换成 MySQL SKIP LOCKED 或 Redis）。
+package queue
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+)
+
+// ErrBusy 队列已满。宁可拒绝一条新消息，也不无限堆积。
+var ErrBusy = errors.New("上一个任务还没跑完，请稍后再发")
+
+// 单条 lane 的待跑上限（不含正在跑的那条）
+const laneDepth = 8
+
+type Job struct {
+	BotID   int64
+	UserID  int64
+	Source  string // user | cron
+	Content string
+}
+
+type Queue struct {
+	run  func(context.Context, Job)
+	sem  chan struct{} // 控制全局并发上限，作用就类似信号量，用struct{}就是因为它不占额外的内存
+	idle time.Duration // 一条 lane 空闲多久后退出，测试里可以调小
+
+	mu      sync.Mutex
+	lanes   map[int64]chan Job
+	cancels map[int64]context.CancelFunc
+}
+
+// New 创建一个队列。concurrency 是全局同时跑几个 bot 的上限。
+func New(concurrency int, run func(context.Context, Job)) *Queue {
+	return &Queue{
+		run:     run,
+		sem:     make(chan struct{}, concurrency),
+		idle:    laneIdle,
+		lanes:   make(map[int64]chan Job), // 英文为“车道”，每个Bot是串行的，很像车流，取出一个跑完，再跑下一个
+		cancels: make(map[int64]context.CancelFunc),
+	}
+}
+
+// Push 不阻塞：入队成功立刻返回，队列满了返回 ErrBusy。
+func (q *Queue) Push(job Job) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	ch, ok := q.lanes[job.BotID]
+	if !ok {
+		ch = make(chan Job, laneDepth)
+		q.lanes[job.BotID] = ch
+		// 如果是第一次创建这个lane,则在后台一直取这个lane中的job执行
+		go q.lane(job.BotID, ch)
+	}
+
+	select {
+	case ch <- job:
+		return nil
+	default:
+		return ErrBusy
+	}
+}
+
+// Cancel 掐断某个 bot 正在跑的那条（用户点"停止"），排队中的不动。
+func (q *Queue) Cancel(botID int64) {
+	q.mu.Lock()
+	cancel := q.cancels[botID]
+	q.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// laneIdle 一条 lane 空闲多久后退出。不退的话每个用过的 bot 都会留一条
+// 永远阻塞在 range 上的 goroutine（range 只在通道 close 后才结束，而我们从没关过它）。
+const laneIdle = 5 * time.Minute
+
+// lane 是一个 bot 的串行 worker：取出一个、跑完、再取下一个。
+func (q *Queue) lane(botID int64, ch chan Job) {
+	idle := time.NewTimer(q.idle)
+	defer idle.Stop()
+
+	for {
+		select {
+		case job := <-ch:
+			idle.Stop()
+			q.handle(botID, job)
+			idle.Reset(q.idle)
+
+		case <-idle.C:
+			// 和 Push 抢同一把锁：拿到锁时通道还是空的，说明这期间没人塞新 job，
+			// 才能安全地把 map 里的 lane 摘掉并退出。
+			q.mu.Lock()
+			if len(ch) == 0 && q.lanes[botID] == ch {
+				delete(q.lanes, botID)
+				q.mu.Unlock()
+				return
+			}
+			q.mu.Unlock()
+			idle.Reset(q.idle)
+		}
+	}
+}
+
+// handle 执行一个 job：占全局并发名额、登记取消函数（供 Stop 用），跑完再还回去。
+func (q *Queue) handle(botID int64, job Job) {
+	q.sem <- struct{}{} // 全局并发上限，跨 bot 生效
+	defer func() { <-q.sem }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	q.mu.Lock()
+	q.cancels[botID] = cancel
+	q.mu.Unlock()
+
+	defer func() {
+		cancel()
+		q.mu.Lock()
+		delete(q.cancels, botID)
+		q.mu.Unlock()
+	}()
+
+	q.run(ctx, job)
+}

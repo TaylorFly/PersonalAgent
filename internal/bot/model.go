@@ -22,10 +22,25 @@ type Bot struct {
 type ChatHistory struct {
 	ID        int64           `gorm:"primaryKey" json:"id"`
 	BotID     int64           `json:"bot_id"`
-	Role      string          `gorm:"size:16" json:"role"` // system, user, assistant, tool
+	Role      string          `gorm:"size:16" json:"role"`                // system, user, assistant, tool
+	Source    string          `gorm:"size:16;default:user" json:"source"` // user, cron
 	Content   string          `gorm:"type:mediumtext" json:"content"`
 	Payload   json.RawMessage `json:"payload"`
 	CreatedAt time.Time       `json:"created_at"`
+}
+
+// BotTask 是一条定时任务：到点往 bot 的队列里塞一个 job。
+// next_run_at 落库而不是只在内存里排，进程重启后照样知道谁该跑。
+type BotTask struct {
+	ID        int64     `gorm:"primaryKey" json:"id"`
+	BotID     int64     `json:"bot_id"`
+	UserID    int64     `json:"user_id"`
+	Cron      string    `gorm:"size:64" json:"cron"` // Cron是一个表达式
+	Prompt    string    `gorm:"type:text" json:"prompt"`
+	Enabled   bool      `json:"enabled"`
+	NextRunAt time.Time `json:"next_run_at"` // 计算出来的下次运行的时间
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type CreateBotRequest struct {
@@ -41,7 +56,14 @@ const (
 )
 
 func (ChatHistory) TableName() string { return "chat_history" }
+func (BotTask) TableName() string     { return "bot_tasks" }
 func (Bot) TableName() string         { return "bots" }
+
+// chat_history.source 的取值：这条对话是谁开的头
+const (
+	SourceUser = "user"
+	SourceCron = "cron"
+)
 
 type ChatRequest struct {
 	BotID      int64  `json:"bot_id"`

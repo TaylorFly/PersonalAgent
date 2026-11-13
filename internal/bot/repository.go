@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -56,6 +57,11 @@ func (repo *BotRepository) AppendHistory(ctx context.Context, chatHistory *ChatH
 	return repo.db.WithContext(ctx).Create(chatHistory).Error
 }
 
+// DeleteHistory 回滚一条刚写入的历史（入队失败时用）。
+func (repo *BotRepository) DeleteHistory(ctx context.Context, id int64) error {
+	return repo.db.WithContext(ctx).Delete(&ChatHistory{}, id).Error
+}
+
 // ListHistory 取某个 bot 的聊天记录，按时间正序返回（老 -> 新）。
 // limit > 0 时只取最近 limit 条；limit <= 0（如 -1）表示全部。
 func (repo *BotRepository) ListHistory(ctx context.Context, botID int64, limit int) ([]ChatHistory, error) {
@@ -74,4 +80,33 @@ func (repo *BotRepository) ListHistory(ctx context.Context, botID int64, limit i
 	}
 
 	return rows, q.Order("id asc").Find(&rows).Error
+}
+
+func (repo *BotRepository) CreateTask(ctx context.Context, task *BotTask) error {
+	return repo.db.WithContext(ctx).Create(task).Error
+}
+
+// due：到期的
+// DueTasks 取出到点该跑的定时任务。调度器拿到后先推进 next_run_at 再入队。
+func (repo *BotRepository) DueTasks(ctx context.Context, now time.Time, limit int) ([]BotTask, error) {
+	var tasks []BotTask
+	err := repo.db.WithContext(ctx).
+		Where("enabled = 1 and next_run_at <= ?", now).
+		Order("next_run_at").
+		Limit(limit).
+		Find(&tasks).Error
+	return tasks, err
+}
+
+// AdvanceTask 用 next_run_at 做乐观锁：只有"我看到的那次"还没被别人推进时才成功。
+// 一次性提醒（cron 为空）跑完把 enabled 置 0，永久任务则推进到下一次。
+// 返回值 ok=false 表示这一拍交给别人跑，本次跳过。
+func (repo *BotRepository) AdvanceTask(ctx context.Context, taskID int64, expect, next time.Time, enabled bool) (bool, error) {
+	res := repo.db.WithContext(ctx).Model(&BotTask{}).
+		Where("id = ? and next_run_at = ?", taskID, expect).
+		Updates(map[string]any{"next_run_at": next, "enabled": enabled})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
 }
