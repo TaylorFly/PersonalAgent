@@ -53,6 +53,8 @@ func (s *Scheduler) Tick(ctx context.Context) {
 	for _, task := range tasks {
 		// 一次性提醒（cron 为空）：跑完就停用，不再推进
 		next, enabled := task.NextRunAt, false
+
+		// 如果不是一次性任务，则把enable设置为true
 		if task.Cron != "" {
 			spec, err := cron.ParseStandard(task.Cron)
 			if err != nil {

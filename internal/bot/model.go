@@ -37,7 +37,7 @@ type BotTask struct {
 	UserID    int64     `json:"user_id"`
 	Cron      string    `gorm:"size:64" json:"cron"` // Cron是一个表达式
 	Prompt    string    `gorm:"type:text" json:"prompt"`
-	Enabled   bool      `json:"enabled"`
+	Enabled   bool      `json:"enabled"`     // 这个任务还有没有下一次
 	NextRunAt time.Time `json:"next_run_at"` // 计算出来的下次运行的时间
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
