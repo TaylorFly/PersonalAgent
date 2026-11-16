@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"gin-learn/internal/agent/core"
@@ -21,18 +20,13 @@ func (a *Agent) RefineMemory(ctx context.Context, reg *tools.Registry, botID int
 		return nil
 	}
 
-	var runErr error
-	a.Run(ctx, RunSpec{
+	// 事件全丢弃：这是后台任务，不写 chat_history、也不推给前端
+	return a.Run(ctx, RunSpec{
 		BotID: botID,
 		Reg:   reg,
 		Prompts: []Prompt{
 			openai.SystemMessage(RefineMemoryPrompt),
 			openai.UserMessage(transcript),
 		},
-	}, func(ev core.ChatEvent) {
-		if ev.Type == core.EventError {
-			runErr = errors.New(ev.Error)
-		}
-	})
-	return runErr
+	}, func(core.ChatEvent) {})
 }

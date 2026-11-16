@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"gin-learn/internal/agent/core"
 	"gin-learn/internal/agent/tools"
 
@@ -20,10 +21,20 @@ type Agent struct {
 
 type Emit func(core.ChatEvent)
 
+// RunSpec 一次对话需要的东西。
+//
+// prompts 有两个来源，二选一：
+//   - Store：历史从库里现取，按摘要 + 水位线拼装，每步之前可以压缩（正常对话）
+//   - Prompts：直接用现成的消息，不压缩（整理记忆这种一次性任务）
 type RunSpec struct {
-	BotID   int64
-	Reg     *tools.Registry
-	Prompts []Prompt
+	BotID int64
+	Reg   *tools.Registry
+
+	Store     Store  // 历史来源，可为 nil
+	Workspace string // 沙箱目录，用来读记忆块
+	Question  string // 本次提问，配合 Store 使用
+
+	Prompts []Prompt // Store 为 nil 时直接用它
 }
 
 func NewAgent(c *Credential) *Agent {
@@ -37,28 +48,57 @@ func NewAgent(c *Credential) *Agent {
 	return &Agent{c, &client}
 }
 
+// Complete 是一次性的普通补全：不带工具、不跑循环。给摘要这类辅助任务用。
+func (a *Agent) Complete(ctx context.Context, system, user string, maxTokens int) (string, error) {
+	resp, err := a.client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
+		Model:               a.credential.Model,
+		Messages:            []openai.ChatCompletionMessageParamUnion{openai.SystemMessage(system), openai.UserMessage(user)},
+		MaxCompletionTokens: openai.Int(int64(maxTokens)),
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(resp.Choices) == 0 {
+		return "", errors.New("模型没有返回内容")
+	}
+	return resp.Choices[0].Message.Content, nil
+}
+
 // 最多几轮工具调用（防止模型反复调同一个工具烧钱）
 const maxSteps = 100
 
 // Run 跑一轮完整对话：模型要调工具就执行并把结果回填，直到它给出最终回答。
-func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) {
+func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 	botID := runSpec.BotID
-	prompts := runSpec.Prompts
 	reg := runSpec.Reg
 
+	prompts := runSpec.Prompts
+	if runSpec.Store != nil {
+		summary, items, err := runSpec.Store.Load(ctx)
+		if err != nil {
+			return fail(emit, err, botID)
+		}
+		prompts = messages(runSpec.Workspace, summary, items, runSpec.Question)
+	}
+
 	for range maxSteps {
+		// 每步之前给压缩一次机会：真正堆上下文的是循环里的工具结果
+		next, err := a.compact(ctx, runSpec, prompts)
+		if err != nil {
+			return fail(emit, fmt.Errorf("%w: %v", ErrCompact, err), botID)
+		}
+		prompts = next
+
 		resp, err := a.client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
 			Model:    a.credential.Model,
 			Messages: prompts,
 			Tools:    reg.ToolDefinitions(),
 		})
 		if err != nil {
-			emit(core.NewError(err, botID))
-			return
+			return fail(emit, fmt.Errorf("%w: %v", ErrLLM, err), botID)
 		}
 		if len(resp.Choices) == 0 {
-			emit(core.NewError(errors.New("模型没有返回 choices"), botID))
-			return
+			return fail(emit, fmt.Errorf("%w: 模型没有返回 choices", ErrLLM), botID)
 		}
 
 		msg := resp.Choices[0].Message
@@ -66,7 +106,7 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) {
 
 		if len(msg.ToolCalls) == 0 {
 			emit(core.NewAnswer(msg.Content, botID)) // 没有工具调用 = 最终回答
-			return
+			return nil
 		}
 
 		for _, tc := range msg.ToolCalls {
@@ -77,9 +117,17 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) {
 				out = "ERROR: " + err.Error() // 错误回给模型，让它自己改
 			}
 			emit(core.NewToolResult(tc.Function.Name, openai.ToolMessage(out, tc.ID), botID))
-			prompts = append(prompts, openai.ToolMessage(out, tc.ID))
+			// 进 prompt 的那份要截断（事件和库里保留全文），否则一次 ls 就能把上下文撑爆
+			prompts = append(prompts, openai.ToolMessage(Truncate(out, ToolResultChars), tc.ID))
 		}
 	}
 	// 跑满 maxSteps 都没给出最终回答：也要发一条终止事件，否则 SSE 永远收不了尾
-	emit(core.NewError(errors.New("工具调用轮数超限"), botID))
+	return fail(emit, errors.New("工具调用轮数超限"), botID)
+}
+
+// fail 先推一条 error 事件再返回错误：前端靠这条收尾（SSE 是常驻的，
+// 没有终止事件就一直转圈），调用方靠返回值判断这一轮有没有成功。
+func fail(emit Emit, err error, botID int64) error {
+	emit(core.NewError(err, botID))
+	return err
 }

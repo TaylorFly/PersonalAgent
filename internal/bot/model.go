@@ -56,8 +56,19 @@ const (
 )
 
 func (ChatHistory) TableName() string { return "chat_history" }
+func (BotContext) TableName() string  { return "bot_context" }
 func (BotTask) TableName() string     { return "bot_tasks" }
 func (Bot) TableName() string         { return "bots" }
+
+// BotContext 是每个 bot 的上下文状态：一份摘要 + 水位线。
+// 它只影响"发给模型什么"，不影响 chat_history 里的完整记录。
+type BotContext struct {
+	BotID        int64     `gorm:"primaryKey" json:"bot_id"`
+	Summary      string    `gorm:"type:mediumtext" json:"summary"`
+	FirstKeptID  int64     `json:"first_kept_id"`
+	TokensBefore int       `json:"tokens_before"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
 
 // chat_history.source 的取值：这条对话是谁开的头
 const (

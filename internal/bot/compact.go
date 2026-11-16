@@ -1,0 +1,41 @@
+package bot
+
+// historyStore 把 chat_history + bot_context 接成 agent.Store。
+// 压缩逻辑全在 agent 那边，这里只负责"历史从哪来、摘要存哪"。
+
+import (
+	"context"
+
+	"gin-learn/internal/agent"
+)
+
+type historyStore struct {
+	repo  *BotRepository
+	botID int64
+}
+
+// Load 读水位线之后的全部历史，转成 agent 能用的形状。
+func (s historyStore) Load(ctx context.Context) (string, []agent.Item, error) {
+	state, err := s.repo.GetContext(ctx, s.botID)
+	if err != nil {
+		return "", nil, err
+	}
+	rows, err := s.repo.ListHistorySince(ctx, s.botID, state.FirstKeptID)
+	if err != nil {
+		return "", nil, err
+	}
+
+	items := make([]agent.Item, 0, len(rows))
+	for _, row := range rows {
+		_, prompt, err := rowToPrompt(row)
+		if err != nil {
+			return "", nil, err
+		}
+		items = append(items, agent.Item{ID: row.ID, Prompt: prompt})
+	}
+	return state.Summary, items, nil
+}
+
+func (s historyStore) Save(ctx context.Context, summary string, keepFromID int64, tokensBefore int) error {
+	return s.repo.SaveSummary(ctx, s.botID, summary, keepFromID, tokensBefore)
+}

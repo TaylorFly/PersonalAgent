@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type BotRepository struct {
@@ -60,6 +61,43 @@ func (repo *BotRepository) AppendHistory(ctx context.Context, chatHistory *ChatH
 // DeleteHistory 回滚一条刚写入的历史（入队失败时用）。
 func (repo *BotRepository) DeleteHistory(ctx context.Context, id int64) error {
 	return repo.db.WithContext(ctx).Delete(&ChatHistory{}, id).Error
+}
+
+// GetContext 取上下文状态，没有就是零值（还没压过缩）。
+func (repo *BotRepository) GetContext(ctx context.Context, botID int64) (*BotContext, error) {
+	var state BotContext
+	err := repo.db.WithContext(ctx).Where("bot_id = ?", botID).Take(&state).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return &BotContext{BotID: botID}, nil
+	}
+	return &state, err
+}
+
+// SaveSummary 记下新摘要和水位线。没有行就插，有就覆盖。
+func (repo *BotRepository) SaveSummary(ctx context.Context, botID int64, summary string, firstKeptID int64, tokensBefore int) error {
+	row := map[string]any{
+		"bot_id":        botID,
+		"summary":       summary,
+		"first_kept_id": firstKeptID,
+		"tokens_before": tokensBefore,
+	}
+	return repo.db.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "bot_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"summary", "first_kept_id", "tokens_before"}),
+		}).
+		Table("bot_context").
+		Create(row).Error
+}
+
+// ListHistorySince 取 id > afterID 的聊天记录（正序）。0 表示全部。
+func (repo *BotRepository) ListHistorySince(ctx context.Context, botID, afterID int64) ([]ChatHistory, error) {
+	var rows []ChatHistory
+	err := repo.db.WithContext(ctx).
+		Where("bot_id = ? and id > ?", botID, afterID).
+		Order("id asc").
+		Find(&rows).Error
+	return rows, err
 }
 
 // ListHistory 取某个 bot 的聊天记录，按时间正序返回（老 -> 新）。

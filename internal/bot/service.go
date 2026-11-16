@@ -95,23 +95,18 @@ func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
 	}
 	defer box.Close()
 
-	// 加载对话历史
-	_, history, err := sv.LoadPrompts(ctx, job.BotID, -1)
-	if err != nil {
-		log.Printf("bot %d 加载历史失败: %v", job.BotID, err)
-		sv.publish(ctx, core.NewError(errors.New("加载历史失败"), job.BotID))
-		return
-	}
-
 	// tools
 	reg := tools.NewSandboxRegistry(box)
 
 	// tools中加一个reminder工具
 	sv.RegisterRemind(job.BotID, reg) // 用户说"提醒我…"时 agent 自己排一条
-	sv.agent.Run(ctx, agent.RunSpec{
-		BotID:   job.BotID,
-		Prompts: buildPrompts(box.Workspace(), job.Content, history),
-		Reg:     reg,
+	// 历史、压缩、prompt 拼装全在 agent 里：这里只给原料和存储位置
+	err = sv.agent.Run(ctx, agent.RunSpec{
+		BotID:     job.BotID,
+		Reg:       reg,
+		Workspace: box.Workspace(),
+		Question:  job.Content,
+		Store:     historyStore{repo: sv.repo, botID: job.BotID},
 	}, func(ce core.ChatEvent) {
 		// 用户点了"停止"或超时：别把 context canceled 这种原始错误甩给前端
 		if ce.Type == core.EventError && ctx.Err() != nil {
@@ -119,6 +114,9 @@ func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
 		}
 		sv.publish(ctx, ce)
 	})
+	if err != nil {
+		log.Printf("bot %d 这一轮失败: %v", job.BotID, err)
+	}
 
 	// 对话结束：让 agent 自己判断要不要记点什么（失败只记日志，不影响对话）。
 	// 留在 worker 里是为了和对话串行——两个 run 同时改记忆文件会互相覆盖。
@@ -235,48 +233,6 @@ func (sv *BotService) transcript(ctx context.Context, botID int64) string {
 	return b.String()
 }
 
-// buildPrompts 组装一次请求的 messages：
-//
-//	[稳定的一句话 system][历史][记忆块 system][这次的问题]
-//
-// 记忆块每轮现读、现拼、不落库：历史部分是纯追加的缓存前缀，
-// 变化的只有末尾那一小块。
-func buildPrompts(workspace, question string, history []agent.Prompt) []agent.Prompt {
-	// history 的最后一条就是刚存进 chat_history 的这次提问，尾部会单独放，这里摘掉
-	if n := len(history); n > 0 {
-		history = history[:n-1]
-	}
-
-	prompts := make([]agent.Prompt, 0, len(history)+3)
-	prompts = append(prompts, openai.SystemMessage(agent.SystemPrompt))
-
-	// 历史里万一混进 system 行（旧数据、手工插入），这里必须丢掉：
-	// system 只由 slot 0 和下面的记忆块提供，多一份就是互相打架的指令。
-	for _, p := range history {
-		if p.OfSystem != nil {
-			continue
-		}
-		prompts = append(prompts, p)
-	}
-
-	soul, memoryEntries, userEntries := agent.ReadMemory(workspace)
-	if block := agent.BuildMemoryBlock(soul, memoryEntries, userEntries); block != "" {
-		prompts = append(prompts, openai.SystemMessage(block))
-	}
-
-	// 当前时间也要给模型：它得自己算"明天九点"是几号。
-	// 这条每分钟都在变，所以放尾部——塞进缓存前缀里等于每轮都让缓存失效。
-	prompts = append(prompts, openai.SystemMessage("当前时间："+nowLine()))
-	return append(prompts, openai.UserMessage(question))
-}
-
-// nowLine 给模型看的当前时间，带星期和时区。
-func nowLine() string {
-	now := time.Now()
-	week := [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}[now.Weekday()]
-	return now.Format("2006-01-02 15:04") + " " + week + " " + now.Format("Z07:00")
-}
-
 // LoadPrompts 一次拿两样东西：
 //   - vos：给前端还原聊天记录的事件列表，payload 已截断（和实时推流同一个形状）
 //   - prompts：给模型的完整上下文，内容不截断，tool_calls / tool_call_id 原样还原
@@ -326,7 +282,7 @@ func rowToPrompt(row ChatHistory) (*core.ChatEventVO, agent.Prompt, error) {
 			return nil, agent.Prompt{}, fmt.Errorf("tool 消息 id=%d 缺少 tool_call_id", row.ID)
 		}
 		vo := core.ChatEventVO{Type: core.EventToolResult, Payload: truncatePayload(row.Content)}
-		return &vo, openai.ToolMessage(row.Content, payload.ToolCallID), nil
+		return &vo, openai.ToolMessage(agent.Truncate(row.Content, agent.ToolResultChars), payload.ToolCallID), nil
 	case RoleAssistant:
 		msg := openai.ChatCompletionMessageParamOfAssistant(row.Content)
 		var payload struct {
