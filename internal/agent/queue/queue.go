@@ -2,7 +2,8 @@
 //
 // 用户消息和定时任务排同一条队，保证同一个 bot 任何时刻只有一个 agent 在跑：
 // 两个 run 交错写历史、互相覆盖记忆文件，是最难查的一类 bug。
-// 队列在内存里，所以一个进程就是唯一实例（多副本要换成 MySQL SKIP LOCKED 或 Redis）。
+// Queue 是单进程执行器：用内存 lane 保证同 Bot 串行，并限制全局并发。
+// 任务的持久化投递由 RabbitMQ 负责，多个进程同时消费时不能直接沿用这套串行保证。
 package queue
 
 import (
@@ -23,6 +24,8 @@ type Job struct {
 	UserID  int64
 	Source  string // user | cron
 	Content string
+
+	done func() // 消息执行的收尾动作，例如 RabbitMQ ACK
 }
 
 type Queue struct {
@@ -38,9 +41,9 @@ type Queue struct {
 // New 创建一个队列。concurrency 是全局同时跑几个 bot 的上限。
 func New(concurrency int, run func(context.Context, Job)) *Queue {
 	return &Queue{
-		run:     run,
+		run:     run, // 真正执行job的方法
 		sem:     make(chan struct{}, concurrency),
-		idle:    laneIdle,
+		idle:    laneIdle,                 // 一个lane经过5min空闲会被销毁
 		lanes:   make(map[int64]chan Job), // 英文为“车道”，每个Bot是串行的，很像车流，取出一个跑完，再跑下一个
 		cancels: make(map[int64]context.CancelFunc),
 	}

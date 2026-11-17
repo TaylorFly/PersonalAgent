@@ -23,16 +23,19 @@ type BotService struct {
 	repo  *BotRepository
 	agent *agent.Agent
 	bus   *core.EventBus
-	queue *queue.Queue
+	queue *queue.RabbitMQ
 }
 
 // 全局同时跑几个 bot；单个 bot 内部因为队列本身就是串行的。
 const runConcurrency = 4
 
-func NewBotService(repo *BotRepository, agent *agent.Agent, bus *core.EventBus) *BotService {
-	sv := &BotService{repo: repo, agent: agent, bus: bus}
-	sv.queue = queue.New(runConcurrency, sv.RunJob)
-	return sv
+func NewBotService(repo *BotRepository, agent *agent.Agent, bus *core.EventBus, mq *queue.RabbitMQ) *BotService {
+	return &BotService{repo: repo, agent: agent, bus: bus, queue: mq}
+}
+
+// RunJobs 启动 RabbitMQ 消费者，实际执行仍复用 RunJob。
+func (sv *BotService) RunJobs(ctx context.Context) error {
+	return sv.queue.Run(ctx, runConcurrency, sv.RunJob)
 }
 
 func (sv *BotService) CreateBot(ctx context.Context, userID int64, botName string) (*Bot, error) {
@@ -67,7 +70,7 @@ func (sv *BotService) enqueue(ctx context.Context, job queue.Job) error {
 		return ErrAppendChatHistory
 	}
 	// 队列中新增该job,agent会从后台取
-	if err := sv.queue.Push(job); err != nil {
+	if err := sv.queue.Push(ctx, job); err != nil {
 		// 如果入队失败，则从db中删除
 		sv.repo.DeleteHistory(ctx, row.ID)
 		return err

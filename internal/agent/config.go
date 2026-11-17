@@ -7,8 +7,6 @@ import (
 	"log"
 	"os"
 	"strings"
-
-	"github.com/joho/godotenv"
 )
 
 type Credential struct {
@@ -20,9 +18,6 @@ type Credential struct {
 var EnvError = errors.New("请检查当前工作目录下的 .env 或环境变量")
 
 func NewCredential() (*Credential, error) {
-	if err := godotenv.Load("../../.env"); err != nil {
-		log.Printf("加载 .env 失败，将使用已有环境变量：%v", err)
-	}
 	for _, name := range []string{"OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY"} {
 		if strings.TrimSpace(os.Getenv(name)) == "" {
 			log.Printf("缺少配置 %s；请检查当前工作目录下的 .env 或环境变量", name)
