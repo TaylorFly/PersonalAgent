@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"os"
+	"strings"
 
 	"gin-learn/internal/agent"
 	"gin-learn/internal/agent/core"
@@ -19,7 +19,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const secret = "gin-learn-secret-fdkki89rqwehufuas69ry3gqsfd"
+const defaultHTTPAddr = ":8080"
 
 func main() {
 	_ = godotenv.Load() // 没 .env 就用已有环境变量
@@ -32,15 +32,22 @@ func main() {
 		log.Fatal(err)
 	}
 
+	jwtSecret := strings.TrimSpace(os.Getenv("JWT_SECRET"))
+	if jwtSecret == "" {
+		log.Fatal("缺少环境变量 JWT_SECRET（至少 32 字节，可用 openssl rand -hex 32 生成）")
+	}
+
 	cred, err := agent.NewCredential()
 	if err != nil {
-		fmt.Println("创建LLM凭证出错")
-		return
+		log.Fatal(err)
 	}
 	bus := core.NewEventBus()
-	agent := agent.NewAgent(cred)
+	ag := agent.NewAgent(cred)
 
-	manager, _ := util.NewManager(secret)
+	manager, err := util.NewManager(jwtSecret)
+	if err != nil {
+		log.Fatal(err)
+	}
 	userRepo := user.NewUserRepository(db)
 	userService := user.NewUserService(userRepo, manager)
 	userHandler := user.NewUserHandler(userService)
@@ -54,7 +61,7 @@ func main() {
 	}
 	defer jobQueue.Close()
 
-	botService := bot.NewBotService(botRepo, agent, bus, jobQueue)
+	botService := bot.NewBotService(botRepo, ag, bus, jobQueue)
 	botHandler := bot.NewBotHandler(botService, bus)
 
 	go func() {
@@ -75,5 +82,10 @@ func main() {
 	}
 	r := router.NewRouter(&routerDeps)
 
-	log.Fatal(r.Run(":8080"))
+	addr := strings.TrimSpace(os.Getenv("HTTP_ADDR"))
+	if addr == "" {
+		addr = defaultHTTPAddr
+	}
+	log.Printf("HTTP 服务监听 %s", addr)
+	log.Fatal(r.Run(addr))
 }

@@ -21,10 +21,24 @@ func (repo *BotRepository) CreateBot(ctx context.Context, bot *Bot) error {
 	return repo.db.WithContext(ctx).Create(bot).Error
 }
 
-// GetBot 取一条 bot。StartAgent 需要它的 system_prompt 和 model。
+// GetBot 取一条 bot（内部使用，不校验归属）。
+// 只给任务执行、定时提醒这类已经过入口校验的路径用；面向用户的接口一律用 GetOwnedBot。
 func (repo *BotRepository) GetBot(ctx context.Context, botID int64) (*Bot, error) {
 	var b Bot
 	err := repo.db.WithContext(ctx).First(&b, botID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrBotNotFound
+	}
+	return &b, err
+}
+
+// GetOwnedBot 取属于 userID 的 bot。
+// bot 不存在和 bot 不属于该用户都返回 ErrBotNotFound，避免通过错误信息探测别人的 bot id。
+func (repo *BotRepository) GetOwnedBot(ctx context.Context, botID, userID int64) (*Bot, error) {
+	var b Bot
+	err := repo.db.WithContext(ctx).
+		Where("id = ? AND user_id = ?", botID, userID).
+		First(&b).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, ErrBotNotFound
 	}
@@ -43,8 +57,11 @@ func (repo *BotRepository) ListBots(ctx context.Context, userID int64) ([]*Bot, 
 	return bots, nil
 }
 
-func (repo *BotRepository) RemoveBot(ctx context.Context, botID int64) error {
-	res := repo.db.WithContext(ctx).Delete(&Bot{}, botID)
+// RemoveBot 只删除属于 userID 的 bot；不属于时按不存在处理。
+func (repo *BotRepository) RemoveBot(ctx context.Context, botID, userID int64) error {
+	res := repo.db.WithContext(ctx).
+		Where("id = ? AND user_id = ?", botID, userID).
+		Delete(&Bot{})
 	if res.Error != nil {
 		return ErrRemoveFailed
 	}

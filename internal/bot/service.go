@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +28,16 @@ type BotService struct {
 }
 
 // 全局同时跑几个 bot；单个 bot 内部因为队列本身就是串行的。
-const runConcurrency = 4
+const defaultRunConcurrency = 4
+
+// runConcurrency 读 RUN_CONCURRENCY，非法值退回默认值。
+func runConcurrency() int {
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("RUN_CONCURRENCY")))
+	if err != nil || n <= 0 {
+		return defaultRunConcurrency
+	}
+	return n
+}
 
 func NewBotService(repo *BotRepository, agent *agent.Agent, bus *core.EventBus, mq *queue.RabbitMQ) *BotService {
 	return &BotService{repo: repo, agent: agent, bus: bus, queue: mq}
@@ -35,7 +45,7 @@ func NewBotService(repo *BotRepository, agent *agent.Agent, bus *core.EventBus, 
 
 // RunJobs 启动 RabbitMQ 消费者，实际执行仍复用 RunJob。
 func (sv *BotService) RunJobs(ctx context.Context) error {
-	return sv.queue.Run(ctx, runConcurrency, sv.RunJob)
+	return sv.queue.Run(ctx, runConcurrency(), sv.RunJob)
 }
 
 func (sv *BotService) CreateBot(ctx context.Context, userID int64, botName string) (*Bot, error) {
@@ -51,12 +61,19 @@ func (sv *BotService) ListBots(ctx context.Context, userID int64) ([]*Bot, error
 	return sv.repo.ListBots(ctx, userID)
 }
 
-func (sv *BotService) RemoveBot(ctx context.Context, botID int64) error {
-	return sv.repo.RemoveBot(ctx, botID)
+func (sv *BotService) RemoveBot(ctx context.Context, userID, botID int64) error {
+	return sv.repo.RemoveBot(ctx, botID, userID)
+}
+
+// CheckOwner 校验 bot 是否属于该用户。
+// 订阅事件流、停止任务这类不读业务数据的入口也要过一遍，避免按 bot id 越权。
+func (sv *BotService) CheckOwner(ctx context.Context, userID, botID int64) error {
+	_, err := sv.repo.GetOwnedBot(ctx, botID, userID)
+	return err
 }
 
 func (sv *BotService) SendMessage(ctx context.Context, userID, botID int64, source, prompt string) error {
-	if _, err := sv.repo.GetBot(ctx, botID); err != nil {
+	if _, err := sv.repo.GetOwnedBot(ctx, botID, userID); err != nil {
 		return err
 	}
 	// 将该消息放入队列中
@@ -130,9 +147,15 @@ func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
 }
 
 // Stop 掐断正在跑的那条（排队中的不动）。
-func (sv *BotService) Stop(botID int64) { sv.queue.Cancel(botID) }
+func (sv *BotService) Stop(ctx context.Context, userID, botID int64) error {
+	if _, err := sv.repo.GetOwnedBot(ctx, botID, userID); err != nil {
+		return err
+	}
+	sv.queue.Cancel(botID)
+	return nil
+}
 
-// SendMessage 把一次 agent 事件推给前端，并落进 chat_history。，并落进 chat_history。
+// publish 把一次 agent 事件推给前端，并落进 chat_history。
 func (sv *BotService) publish(ctx context.Context, ev core.ChatEvent) {
 	vo := core.ChatEventVO{Type: ev.Type, BotID: ev.BotID, Payload: displayPayload(ev), At: time.Now()}
 	sv.bus.Publish(ev.BotID, vo)
@@ -242,7 +265,12 @@ func (sv *BotService) transcript(ctx context.Context, botID int64) string {
 //
 // 两者分开返回是因为服务端不能拿截断过的历史去请求模型，
 // 而前端也不需要为了显示 100 字把整份工具输出拉下来。
-func (sv *BotService) LoadPrompts(ctx context.Context, botID int64, limit int) ([]core.ChatEventVO, []agent.Prompt, error) {
+func (sv *BotService) LoadPrompts(ctx context.Context, userID, botID int64, limit int) ([]core.ChatEventVO, []agent.Prompt, error) {
+	// 先校验归属：history 里是完整对话，越权读比越权删更严重。
+	if _, err := sv.repo.GetOwnedBot(ctx, botID, userID); err != nil {
+		return nil, nil, err
+	}
+
 	rows, err := sv.repo.ListHistory(ctx, botID, limit)
 	if err != nil {
 		return nil, nil, err

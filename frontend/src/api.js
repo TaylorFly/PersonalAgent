@@ -131,7 +131,8 @@ export const api = {
   bots: {
     list: () => request('/bot/list_bots'),
     create: (name) => request('/bot/create', { method: 'POST', body: { bot_name: name } }),
-    remove: (id) => request(`/bot/remove?bot_id=${encodeURIComponent(id)}`),
+    // 删除会话走 DELETE；后端会校验 bot 是否属于当前用户
+    remove: (id) => request(`/bot/remove?bot_id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
     // 聊天记录（服务端已截断 payload），用于刷新后还原对话
     history: (id) => request(`/bot/history?bot_id=${encodeURIComponent(id)}`),
     stop: (id) => request(`/bot/stop?bot_id=${encodeURIComponent(id)}`, { method: 'POST' }),

@@ -15,16 +15,39 @@ import (
 )
 
 const (
-	// Image 是沙箱镜像（构建见同目录 Dockerfile.agent）
-	Image = "agent-sandbox:dev"
 	// Workspace 是容器内唯一可写的目录
 	Workspace = "/workspace"
-	// BaseDir 是宿主机上放所有会话 workspace 的目录
-	BaseDir = "/home/fly/test/sandboxes"
+
+	// 默认值，实际取环境变量 SANDBOX_IMAGE / SANDBOX_DIR
+	defaultImage   = "agent-sandbox:dev"
+	defaultBaseDir = "data/sandboxes"
 
 	defaultTimeout = 60 * time.Second
 	maxOutput      = 32 << 10 // 给模型看的输出上限
 )
+
+// sandboxImage 是沙箱镜像名。默认 agent-sandbox:dev，构建见同目录 Dockerfile.agent。
+func sandboxImage() string {
+	return envOr("SANDBOX_IMAGE", defaultImage)
+}
+
+// baseDir 是宿主机上放所有会话 workspace 的目录。
+// docker -v 要求宿主机路径是绝对路径，所以这里统一转成绝对路径。
+func baseDir() (string, error) {
+	dir := envOr("SANDBOX_DIR", defaultBaseDir)
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("解析 SANDBOX_DIR %q: %w", dir, err)
+	}
+	return abs, nil
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
 
 // Result 是一次命令执行的结果。
 type Result struct {
@@ -64,7 +87,11 @@ type Docker struct {
 // seed 是首次创建时写进 workspace 的文件（key 是相对 workspace 的路径，已存在的跳过、永不覆盖）。
 func Start(ctx context.Context, sessionID string, seed map[string]string) (*Docker, error) {
 	name := "agent-sbx-" + safeName(sessionID)
-	hostWS := filepath.Join(BaseDir, safeName(sessionID))
+	base, err := baseDir()
+	if err != nil {
+		return nil, err
+	}
+	hostWS := filepath.Join(base, safeName(sessionID))
 
 	if err := os.MkdirAll(hostWS, 0o777); err != nil {
 		return nil, err
@@ -84,7 +111,7 @@ func Start(ctx context.Context, sessionID string, seed map[string]string) (*Dock
 		"--user", "1000:1000", // 非 root
 		"--workdir", Workspace,
 		"-v", hostWS + ":" + Workspace + ":rw", // 唯一挂载点
-		Image, "sleep", "infinity",
+		sandboxImage(), "sleep", "infinity",
 	}
 	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("启动沙箱失败: %v: %s", err, strings.TrimSpace(string(out)))
