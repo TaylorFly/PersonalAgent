@@ -11,6 +11,12 @@ import (
 
 var UnauthorizedError = errors.New("authorization")
 
+const ctxUserID = "X-User-ID"
+
+func UserID(ctx *gin.Context) int64 {
+	return ctx.GetInt64(ctxUserID)
+}
+
 func extractBearerToken(manager *util.Manager, c *gin.Context) (int64, error) {
 	authHeader := c.Request.Header.Get("Authorization")
 	if authHeader == "" {
@@ -36,7 +42,7 @@ func JWTAuth(manager *util.Manager) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{})
 			return
 		}
-		c.Set("X-User-ID", userId)
+		c.Set(ctxUserID, userId)
 		c.Next()
 	}
 }

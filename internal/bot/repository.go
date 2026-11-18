@@ -32,17 +32,14 @@ func (repo *BotRepository) GetBot(ctx context.Context, botID int64) (*Bot, error
 	return &b, err
 }
 
-// GetOwnedBot 取属于 userID 的 bot。
-// bot 不存在和 bot 不属于该用户都返回 ErrBotNotFound，避免通过错误信息探测别人的 bot id。
-func (repo *BotRepository) GetOwnedBot(ctx context.Context, botID, userID int64) (*Bot, error) {
+// 判断bot是否属于该用户
+func (repo *BotRepository) IsOwnedBot(ctx context.Context, botID, userID int64) bool {
 	var b Bot
-	err := repo.db.WithContext(ctx).
-		Where("id = ? AND user_id = ?", botID, userID).
-		First(&b).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, ErrBotNotFound
+	err := repo.db.WithContext(ctx).First(&b, botID).Error
+	if err != nil {
+		return false
 	}
-	return &b, err
+	return b.UserID == userID
 }
 
 func (repo *BotRepository) ListBots(ctx context.Context, userID int64) ([]*Bot, error) {

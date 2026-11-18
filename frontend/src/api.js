@@ -66,9 +66,9 @@ async function request(path, { method = 'GET', body, withAuth = true } = {}) {
 
 // 发消息 = 入队，立刻返回。agent 在服务端队列里跑，结果走 /stream。
 async function sendMessage(botId, prompt) {
-  return request('/bot/send', {
+  return request(`/bot/${botId}/send`, {
     method: 'POST',
-    body: { bot_id: Number(botId), user_prompt: prompt },
+    body: { user_prompt: prompt }, // bot_id 已在路径里，body 只带内容
   })
 }
 
@@ -76,7 +76,7 @@ async function sendMessage(botId, prompt) {
 // 定时任务、别的标签页发的消息，都会从这里推过来。
 // 断线期间的事件不补发：重连后由调用方重新拉 /history。
 async function stream(botId, onEvent, signal) {
-  const url = `/api/bot/stream?bot_id=${encodeURIComponent(botId)}`
+  const url = `/api/bot/${botId}/stream`
   let res
   try {
     res = await fetch(url, {
@@ -127,14 +127,14 @@ export const api = {
 
   sendMessage,
   stream,
-  // 一条 bot 就是一个会话；后端删除接口是 GET /bot/remove（沿用现有路由）
+  // 一条 bot 就是一个会话。针对单个 bot 的接口路径里带 bot_id，
+  // 后端 middleware 统一校验归属（404 = 不存在或不是你的）
   bots: {
     list: () => request('/bot/list_bots'),
     create: (name) => request('/bot/create', { method: 'POST', body: { bot_name: name } }),
-    // 删除会话走 DELETE；后端会校验 bot 是否属于当前用户
-    remove: (id) => request(`/bot/remove?bot_id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    remove: (id) => request(`/bot/${id}/remove`, { method: 'DELETE' }),
     // 聊天记录（服务端已截断 payload），用于刷新后还原对话
-    history: (id) => request(`/bot/history?bot_id=${encodeURIComponent(id)}`),
-    stop: (id) => request(`/bot/stop?bot_id=${encodeURIComponent(id)}`, { method: 'POST' }),
+    history: (id) => request(`/bot/${id}/history`),
+    stop: (id) => request(`/bot/${id}/stop`, { method: 'POST' }),
   },
 }

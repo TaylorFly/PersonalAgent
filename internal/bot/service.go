@@ -65,17 +65,7 @@ func (sv *BotService) RemoveBot(ctx context.Context, userID, botID int64) error 
 	return sv.repo.RemoveBot(ctx, botID, userID)
 }
 
-// CheckOwner 校验 bot 是否属于该用户。
-// 订阅事件流、停止任务这类不读业务数据的入口也要过一遍，避免按 bot id 越权。
-func (sv *BotService) CheckOwner(ctx context.Context, userID, botID int64) error {
-	_, err := sv.repo.GetOwnedBot(ctx, botID, userID)
-	return err
-}
-
 func (sv *BotService) SendMessage(ctx context.Context, userID, botID int64, source, prompt string) error {
-	if _, err := sv.repo.GetOwnedBot(ctx, botID, userID); err != nil {
-		return err
-	}
 	// 将该消息放入队列中
 	return sv.enqueue(ctx, queue.Job{BotID: botID, UserID: userID, Source: source, Content: prompt})
 }
@@ -148,9 +138,6 @@ func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
 
 // Stop 掐断正在跑的那条（排队中的不动）。
 func (sv *BotService) Stop(ctx context.Context, userID, botID int64) error {
-	if _, err := sv.repo.GetOwnedBot(ctx, botID, userID); err != nil {
-		return err
-	}
 	sv.queue.Cancel(botID)
 	return nil
 }
@@ -266,11 +253,6 @@ func (sv *BotService) transcript(ctx context.Context, botID int64) string {
 // 两者分开返回是因为服务端不能拿截断过的历史去请求模型，
 // 而前端也不需要为了显示 100 字把整份工具输出拉下来。
 func (sv *BotService) LoadPrompts(ctx context.Context, userID, botID int64, limit int) ([]core.ChatEventVO, []agent.Prompt, error) {
-	// 先校验归属：history 里是完整对话，越权读比越权删更严重。
-	if _, err := sv.repo.GetOwnedBot(ctx, botID, userID); err != nil {
-		return nil, nil, err
-	}
-
 	rows, err := sv.repo.ListHistory(ctx, botID, limit)
 	if err != nil {
 		return nil, nil, err

@@ -2,6 +2,7 @@ package user
 
 import (
 	"errors"
+	"gin-learn/internal/middleware"
 
 	"github.com/gin-gonic/gin"
 )
@@ -15,12 +16,8 @@ func NewUserHandler(s *UserService) *UserHandler {
 }
 
 func (h *UserHandler) GetByID(c *gin.Context) {
-	id, exists := c.Get("X-User-ID")
-	if !exists {
-		c.JSON(400, gin.H{"error": "invalid id"})
-		return
-	}
-	user, err := h.s.GetByID(c.Request.Context(), id.(int64))
+	id := middleware.UserID(c)
+	user, err := h.s.GetByID(c.Request.Context(), id)
 	if errors.Is(err, ErrUserNotFound) {
 		c.JSON(400, gin.H{"error": "user not found"})
 		return

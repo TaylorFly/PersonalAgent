@@ -77,6 +77,6 @@ const (
 )
 
 type ChatRequest struct {
-	BotID      int64  `json:"bot_id"`
+	// bot_id 不再由 body 传入，改走路径参数 /:bot_id/send，middleware 已校验归属
 	UserPrompt string `json:"user_prompt"`
 }
