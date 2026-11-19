@@ -71,6 +71,10 @@ func (sv *BotService) SendMessage(ctx context.Context, userID, botID int64, sour
 }
 
 func (sv *BotService) enqueue(ctx context.Context, job queue.Job) error {
+	if job.Source == SourceCron {
+		return sv.queue.Push(ctx, job)
+	}
+
 	row := ChatHistory{BotID: job.BotID, Role: RoleUser, Source: job.Source, Content: job.Content}
 	// DB中新增该用户消息
 	if err := sv.repo.AppendHistory(ctx, &row); err != nil {
@@ -91,8 +95,13 @@ func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
-	// 如果该消息是定时任务产生的，将该消息push到前端，保存到db中
+	// 定时任务实际触发时才写入历史并推送前端。
 	if job.Source == SourceCron {
+		row := ChatHistory{BotID: job.BotID, Role: RoleUser, Source: job.Source, Content: job.Content}
+		if err := sv.repo.AppendHistory(ctx, &row); err != nil {
+			log.Printf("bot %d 保存定时任务消息失败: %v", job.BotID, err)
+			return
+		}
 		sv.publish(ctx, core.ChatEvent{Type: core.EventUser, Answer: job.Content, BotID: job.BotID})
 	}
 

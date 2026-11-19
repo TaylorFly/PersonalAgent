@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
@@ -66,15 +67,41 @@ func NewRabbitMQ(url string) (_ *RabbitMQ, err error) {
 
 // Push 发布持久化消息并等待 Broker 确认；业务层仍然只负责入队。
 func (q *RabbitMQ) Push(ctx context.Context, job Job) error {
+	return q.publish(ctx, botJobsExchange, botJobsRoutingKey, job)
+}
+
+// PushDelayed 按延迟时长分队列，避免长 TTL 的消息挡住后面的短延迟消息。
+// 消息到期后通过死信交换机进入现有任务队列，空闲的延迟队列自动清理。
+func (q *RabbitMQ) PushDelayed(ctx context.Context, job Job, delay time.Duration) error {
+	ttl := delay.Milliseconds()
+	if ttl <= 0 {
+		return errors.New("delay 必须至少为 1ms")
+	}
+
+	name := fmt.Sprintf("%s.delay.%d", botJobsQueue, ttl)
+	_, err := q.publisher.QueueDeclare(name, true, false, false, false, amqp.Table{
+		"x-message-ttl":             ttl,
+		"x-dead-letter-exchange":    botJobsExchange,
+		"x-dead-letter-routing-key": botJobsRoutingKey,
+		"x-expires":                 ttl + time.Hour.Milliseconds(),
+	})
+	if err != nil {
+		return fmt.Errorf("声明延迟队列: %w", err)
+	}
+	return q.publish(ctx, "", name, job)
+}
+
+func (q *RabbitMQ) publish(ctx context.Context, exchange, routingKey string, job Job) error {
 	body, err := json.Marshal(job)
 	if err != nil {
 		return fmt.Errorf("序列化任务: %w", err)
 	}
 
+	// 这里返回一条确认对象，如果RabbitMQ确认接受该消息，会ACK一下，此时confirm.wait会收到
 	confirm, err := q.publisher.PublishWithDeferredConfirmWithContext(
 		ctx,
-		botJobsExchange,
-		botJobsRoutingKey,
+		exchange,
+		routingKey,
 		false,
 		false,
 		amqp.Publishing{
@@ -86,6 +113,7 @@ func (q *RabbitMQ) Push(ctx context.Context, job Job) error {
 	if err != nil {
 		return fmt.Errorf("发布任务: %w", err)
 	}
+	// 这里会阻塞直到RabbitMQ ACK该消息
 	acked, err := confirm.WaitContext(ctx)
 	if err != nil {
 		return fmt.Errorf("等待发布确认: %w", err)

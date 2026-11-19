@@ -7,47 +7,65 @@ import (
 	"strings"
 	"time"
 
+	"gin-learn/internal/agent/queue"
 	"gin-learn/internal/agent/tools"
 
 	"github.com/robfig/cron/v3"
 )
 
-// remindArgs 是 agent 自己设提醒时填的参数：一次性给 at，重复给 cron。
-// At是具体的时间点，用来做一次性的提醒
-// Cron是多次，比如每天九点
+// remindArgs 支持指定时间、cron 周期和相对延迟，三选一。
 type remindArgs struct {
 	At     string `json:"at,omitempty" jsonschema_description:"一次性提醒的时间点，RFC3339 格式，例如 2026-11-13T09:00:00+08:00。必须晚于当前时间"`
 	Cron   string `json:"cron,omitempty" jsonschema_description:"重复提醒的 cron 表达式（五段式），例如 0 9 * * * 表示每天 9 点"`
+	Delay  string `json:"delay,omitempty" jsonschema_description:"延迟多久后提醒一次，使用时长格式，例如 30m 表示 30 分钟后，2h 表示 2 小时后，10s 表示 10 秒后"`
 	Prompt string `json:"prompt" jsonschema:"required" jsonschema_description:"到点时对用户说的话，一句话"`
 }
 
-const remindDesc = "给用户设一个提醒。用户说“提醒我”“明天九点”“每天早上”这类话时调用它。" +
-	"一次性提醒填 at（RFC3339，必须晚于当前时间），重复提醒填 cron，两个只能填一个。" +
+const remindDesc = "给用户设一个提醒。用户说“提醒我”“明天九点”“每天早上”“30 分钟后”这类话时调用它。" +
+	"指定时间填 at（RFC3339，必须晚于当前时间），重复提醒填 cron，延迟提醒填 delay（例如 30m），三者只能填一个。" +
 	"设好后到点会自动跑一轮，把 prompt 当作对话发给你自己，你再回复用户。"
 
 // RegisterRemind 把 remind 挂到这一轮的 registry 上。
-// 工具是宿主侧的（只写库、不进沙箱），所以在这里注册而不是 tools 包里。
+// 工具在宿主侧写库或投递消息，不进入沙箱。
 func (sv *BotService) RegisterRemind(botID int64, reg *tools.Registry) {
 	reg.Add("remind", remindDesc, func(ctx context.Context, in remindArgs) (string, error) {
 		return sv.addTask(ctx, botID, in)
 	})
 }
 
-// 添加定时任务到db中，scheduler中的tick会定时扫描db中的任务消费
+// addTask 将延迟提醒交给 MQ，其余任务落库后由 Scheduler 调度。
 func (sv *BotService) addTask(ctx context.Context, botID int64, in remindArgs) (string, error) {
-	// 参数解析，两种时间不能全部为空或者全不为空，prompt不能为空
-	at, cronExpr := strings.TrimSpace(in.At), strings.TrimSpace(in.Cron)
+	at, cronExpr, delayExpr := strings.TrimSpace(in.At), strings.TrimSpace(in.Cron), strings.TrimSpace(in.Delay)
 	if strings.TrimSpace(in.Prompt) == "" {
 		return "", errors.New("prompt 不能为空")
 	}
-	if (at == "") == (cronExpr == "") {
-		return "", errors.New("at 和 cron 只能填一个")
+	modes := 0
+	for _, value := range []string{at, cronExpr, delayExpr} {
+		if value != "" {
+			modes++
+		}
+	}
+	if modes != 1 {
+		return "", errors.New("at、cron 和 delay 只能填一个")
 	}
 
 	bot, err := sv.repo.GetBot(ctx, botID)
 	if err != nil {
 		return "", err
 	}
+	if delayExpr != "" {
+		delay, err := time.ParseDuration(delayExpr)
+		if err != nil {
+			return "", errors.New("delay 格式不合法，用 30m、2h、10s 这样的时长")
+		}
+		when := time.Now().Add(delay)
+		job := queue.Job{BotID: botID, UserID: bot.UserID, Source: SourceCron, Content: in.Prompt}
+		if err := sv.queue.PushDelayed(ctx, job, delay); err != nil {
+			return "", err
+		}
+		return "已设好，下次触发：" + when.Format("2006-01-02 15:04"), nil
+	}
+
 	task := BotTask{BotID: botID, UserID: bot.UserID, Prompt: in.Prompt, Enabled: true}
 
 	switch {
