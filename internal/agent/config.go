@@ -4,7 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"log"
+	"log/slog"
 	"os"
 	"strings"
 )
@@ -20,7 +20,7 @@ var EnvError = errors.New("请检查当前工作目录下的 .env 或环境变�
 func NewCredential() (*Credential, error) {
 	for _, name := range []string{"OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY"} {
 		if strings.TrimSpace(os.Getenv(name)) == "" {
-			log.Printf("缺少配置 %s；请检查当前工作目录下的 .env 或环境变量", name)
+			slog.Error("缺少模型配置", "config", name, "err", EnvError)
 			return nil, EnvError
 		}
 	}

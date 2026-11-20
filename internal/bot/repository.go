@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"gorm.io/gorm"
@@ -37,6 +38,9 @@ func (repo *BotRepository) IsOwnedBot(ctx context.Context, botID, userID int64) 
 	var b Bot
 	err := repo.db.WithContext(ctx).First(&b, botID).Error
 	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			slog.Error("查询 bot 归属失败", "botID", botID, "userID", userID, "err", err)
+		}
 		return false
 	}
 	return b.UserID == userID
@@ -49,6 +53,7 @@ func (repo *BotRepository) ListBots(ctx context.Context, userID int64) ([]*Bot, 
 		Order("id desc").
 		Find(&bots).Error
 	if err != nil {
+		slog.Error("查询 bot 列表失败", "userID", userID, "err", err)
 		return []*Bot{}, ErrBotNotFound
 	}
 	return bots, nil
@@ -60,6 +65,7 @@ func (repo *BotRepository) RemoveBot(ctx context.Context, botID, userID int64) e
 		Where("id = ? AND user_id = ?", botID, userID).
 		Delete(&Bot{})
 	if res.Error != nil {
+		slog.Error("删除 bot 失败", "botID", botID, "userID", userID, "err", res.Error)
 		return ErrRemoveFailed
 	}
 	if res.RowsAffected == 0 {

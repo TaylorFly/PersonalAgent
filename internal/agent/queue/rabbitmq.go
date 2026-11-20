@@ -5,9 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"sync"
-	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
@@ -36,7 +35,9 @@ func NewRabbitMQ(url string) (_ *RabbitMQ, err error) {
 	}
 	defer func() {
 		if err != nil {
-			_ = conn.Close()
+			if closeErr := conn.Close(); closeErr != nil {
+				slog.Warn("初始化失败后关闭 RabbitMQ 连接失败", "err", closeErr)
+			}
 		}
 	}()
 
@@ -67,31 +68,6 @@ func NewRabbitMQ(url string) (_ *RabbitMQ, err error) {
 
 // Push 发布持久化消息并等待 Broker 确认；业务层仍然只负责入队。
 func (q *RabbitMQ) Push(ctx context.Context, job Job) error {
-	return q.publish(ctx, botJobsExchange, botJobsRoutingKey, job)
-}
-
-// PushDelayed 按延迟时长分队列，避免长 TTL 的消息挡住后面的短延迟消息。
-// 消息到期后通过死信交换机进入现有任务队列，空闲的延迟队列自动清理。
-func (q *RabbitMQ) PushDelayed(ctx context.Context, job Job, delay time.Duration) error {
-	ttl := delay.Milliseconds()
-	if ttl <= 0 {
-		return errors.New("delay 必须至少为 1ms")
-	}
-
-	name := fmt.Sprintf("%s.delay.%d", botJobsQueue, ttl)
-	_, err := q.publisher.QueueDeclare(name, true, false, false, false, amqp.Table{
-		"x-message-ttl":             ttl,
-		"x-dead-letter-exchange":    botJobsExchange,
-		"x-dead-letter-routing-key": botJobsRoutingKey,
-		"x-expires":                 ttl + time.Hour.Milliseconds(),
-	})
-	if err != nil {
-		return fmt.Errorf("声明延迟队列: %w", err)
-	}
-	return q.publish(ctx, "", name, job)
-}
-
-func (q *RabbitMQ) publish(ctx context.Context, exchange, routingKey string, job Job) error {
 	body, err := json.Marshal(job)
 	if err != nil {
 		return fmt.Errorf("序列化任务: %w", err)
@@ -100,8 +76,8 @@ func (q *RabbitMQ) publish(ctx context.Context, exchange, routingKey string, job
 	// 这里返回一条确认对象，如果RabbitMQ确认接受该消息，会ACK一下，此时confirm.wait会收到
 	confirm, err := q.publisher.PublishWithDeferredConfirmWithContext(
 		ctx,
-		exchange,
-		routingKey,
+		botJobsExchange,
+		botJobsRoutingKey,
 		false,
 		false,
 		amqp.Publishing{
@@ -121,6 +97,7 @@ func (q *RabbitMQ) publish(ctx context.Context, exchange, routingKey string, job
 	if !acked {
 		return errors.New("RabbitMQ 拒绝了任务消息")
 	}
+	slog.Debug("RabbitMQ 已确认任务发布", "botID", job.BotID, "userID", job.UserID, "source", job.Source, "routingKey", botJobsRoutingKey)
 	return nil
 }
 
@@ -149,10 +126,12 @@ func (q *RabbitMQ) Run(ctx context.Context, concurrency int, run func(context.Co
 	if err != nil {
 		return fmt.Errorf("启动任务消费者: %w", err)
 	}
+	slog.Info("RabbitMQ 任务消费者启动", "queue", botJobsQueue, "concurrency", concurrency)
 
 	for {
 		select {
 		case <-ctx.Done():
+			slog.Info("RabbitMQ 任务消费者停止", "err", ctx.Err())
 			return nil
 		case delivery, ok := <-deliveries:
 			if !ok {
@@ -167,18 +146,24 @@ func (q *RabbitMQ) Run(ctx context.Context, concurrency int, run func(context.Co
 func dispatch(executor *Queue, delivery amqp.Delivery) {
 	var job Job
 	if err := json.Unmarshal(delivery.Body, &job); err != nil {
-		log.Printf("丢弃无法解析的任务: %v", err)
-		_ = delivery.Nack(false, false) // 任务无法解析，无需放回mq，直接丢弃即可
+		slog.Warn("丢弃无法解析的任务", "deliveryTag", delivery.DeliveryTag, "err", err)
+		// 任务无法解析，无需放回mq，直接丢弃即可。
+		if nackErr := delivery.Nack(false, false); nackErr != nil {
+			slog.Error("拒绝无法解析的任务失败", "deliveryTag", delivery.DeliveryTag, "err", nackErr)
+		}
 		return
 	}
 
 	job.done = func() {
 		if err := delivery.Ack(false); err != nil {
-			log.Printf("确认任务消息失败: %v", err)
+			slog.Error("确认任务消息失败", "botID", job.BotID, "deliveryTag", delivery.DeliveryTag, "err", err)
 		}
 	}
 	if err := executor.Push(job); err != nil {
-		_ = delivery.Nack(false, true)
+		slog.Debug("任务执行队列已满，准备重新入队", "botID", job.BotID, "deliveryTag", delivery.DeliveryTag, "err", err)
+		if nackErr := delivery.Nack(false, true); nackErr != nil {
+			slog.Error("任务重新入队失败", "botID", job.BotID, "deliveryTag", delivery.DeliveryTag, "err", nackErr)
+		}
 	}
 }
 
@@ -188,6 +173,8 @@ func (q *RabbitMQ) Cancel(botID int64) {
 	q.mu.RUnlock()
 	if executor != nil {
 		executor.Cancel(botID)
+	} else {
+		slog.Debug("任务消费者尚未启动，跳过取消请求", "botID", botID)
 	}
 }
 

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -32,8 +32,17 @@ const defaultRunConcurrency = 4
 
 // runConcurrency 读 RUN_CONCURRENCY，非法值退回默认值。
 func runConcurrency() int {
-	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("RUN_CONCURRENCY")))
-	if err != nil || n <= 0 {
+	value := strings.TrimSpace(os.Getenv("RUN_CONCURRENCY"))
+	if value == "" {
+		return defaultRunConcurrency
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		slog.Warn("RUN_CONCURRENCY 不合法，使用默认并发数", "value", value, "concurrency", defaultRunConcurrency, "err", err)
+		return defaultRunConcurrency
+	}
+	if n <= 0 {
+		slog.Warn("RUN_CONCURRENCY 必须大于零，使用默认并发数", "value", value, "concurrency", defaultRunConcurrency)
 		return defaultRunConcurrency
 	}
 	return n
@@ -54,6 +63,11 @@ func (sv *BotService) CreateBot(ctx context.Context, userID int64, botName strin
 	bot.Name = botName
 	bot.SystemPrompt = agent.SystemPrompt // 所有 bot 共用同一句，不接受外部传入
 	err := sv.repo.CreateBot(ctx, &bot)
+	if err != nil {
+		slog.Error("创建 bot 失败", "userID", userID, "err", err)
+	} else {
+		slog.Info("创建 bot 成功", "userID", userID, "botID", bot.ID)
+	}
 	return &bot, err
 }
 
@@ -62,7 +76,11 @@ func (sv *BotService) ListBots(ctx context.Context, userID int64) ([]*Bot, error
 }
 
 func (sv *BotService) RemoveBot(ctx context.Context, userID, botID int64) error {
-	return sv.repo.RemoveBot(ctx, botID, userID)
+	err := sv.repo.RemoveBot(ctx, botID, userID)
+	if err == nil {
+		slog.Info("删除 bot 成功", "userID", userID, "botID", botID)
+	}
+	return err
 }
 
 func (sv *BotService) SendMessage(ctx context.Context, userID, botID int64, source, prompt string) error {
@@ -72,20 +90,29 @@ func (sv *BotService) SendMessage(ctx context.Context, userID, botID int64, sour
 
 func (sv *BotService) enqueue(ctx context.Context, job queue.Job) error {
 	if job.Source == SourceCron {
-		return sv.queue.Push(ctx, job)
+		if err := sv.queue.Push(ctx, job); err != nil {
+			return err // 调度器记录 taskID 和原始错误。
+		}
+		slog.Info("定时任务已入队", "content", job.Content, "botID", job.BotID, "userID", job.UserID)
+		return nil
 	}
-
+	slog.Info("收到用户消息", "content", job.Content, "botID", job.BotID, "userID", job.UserID)
 	row := ChatHistory{BotID: job.BotID, Role: RoleUser, Source: job.Source, Content: job.Content}
 	// DB中新增该用户消息
 	if err := sv.repo.AppendHistory(ctx, &row); err != nil {
+		slog.Error("保存用户消息失败", "botID", job.BotID, "userID", job.UserID, "err", err)
 		return ErrAppendChatHistory
 	}
 	// 队列中新增该job,agent会从后台取
 	if err := sv.queue.Push(ctx, job); err != nil {
+		slog.Error("用户消息入队失败", "botID", job.BotID, "userID", job.UserID, "historyID", row.ID, "err", err)
 		// 如果入队失败，则从db中删除
-		sv.repo.DeleteHistory(ctx, row.ID)
+		if rollbackErr := sv.repo.DeleteHistory(ctx, row.ID); rollbackErr != nil {
+			slog.Error("回滚用户消息失败", "botID", job.BotID, "historyID", row.ID, "err", rollbackErr)
+		}
 		return err
 	}
+	slog.Info("用户消息已入队", "botID", job.BotID, "userID", job.UserID, "historyID", row.ID)
 	return nil
 }
 
@@ -94,12 +121,15 @@ func (sv *BotService) enqueue(ctx context.Context, job queue.Job) error {
 func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+	started := time.Now()
+	logger := slog.With("botID", job.BotID, "userID", job.UserID, "source", job.Source)
+	logger.Info("开始执行 bot 任务")
 
 	// 定时任务实际触发时才写入历史并推送前端。
 	if job.Source == SourceCron {
 		row := ChatHistory{BotID: job.BotID, Role: RoleUser, Source: job.Source, Content: job.Content}
 		if err := sv.repo.AppendHistory(ctx, &row); err != nil {
-			log.Printf("bot %d 保存定时任务消息失败: %v", job.BotID, err)
+			logger.Error("保存定时任务消息失败", "err", err)
 			return
 		}
 		sv.publish(ctx, core.ChatEvent{Type: core.EventUser, Answer: job.Content, BotID: job.BotID})
@@ -108,15 +138,18 @@ func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
 	// 创建/打开 sandbox，传入默认的三个Memory
 	box, err := sandbox.Start(ctx, strconv.FormatUint(uint64(job.BotID), 10), agent.MemorySeed())
 	if err != nil {
-		log.Printf("bot %d 启动沙箱失败: %v", job.BotID, err)
+		logger.Error("启动沙箱失败", "err", err)
 		sv.publish(ctx, core.NewError(errors.New("启动沙箱失败"), job.BotID))
 		return
 	}
-	defer box.Close()
+	defer func() {
+		if err := box.Close(); err != nil {
+			logger.Warn("关闭沙箱失败", "err", err)
+		}
+	}()
 
 	// tools
 	reg := tools.NewSandboxRegistry(box)
-
 	// tools中加一个reminder工具
 	sv.RegisterRemind(job.BotID, reg) // 用户说"提醒我…"时 agent 自己排一条
 	// 历史、压缩、prompt 拼装全在 agent 里：这里只给原料和存储位置
@@ -134,19 +167,34 @@ func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
 		sv.publish(ctx, ce)
 	})
 	if err != nil {
-		log.Printf("bot %d 这一轮失败: %v", job.BotID, err)
+		switch ctx.Err() {
+		case context.Canceled:
+			logger.Info("bot 对话已取消", "duration", time.Since(started), "err", err)
+		case context.DeadlineExceeded:
+			logger.Warn("bot 对话超时", "duration", time.Since(started), "err", err)
+		default:
+			logger.Error("bot 运行失败", "duration", time.Since(started), "err", err)
+		}
+	} else {
+		logger.Info("bot 对话完成", "duration", time.Since(started))
 	}
 
 	// 对话结束：让 agent 自己判断要不要记点什么（失败只记日志，不影响对话）。
 	// 留在 worker 里是为了和对话串行——两个 run 同时改记忆文件会互相覆盖。
 	// 代价是下一个任务要多等十几秒，先接受。
 	if err := sv.agent.RefineMemory(ctx, reg, job.BotID, sv.transcript(ctx, job.BotID)); err != nil {
-		log.Printf("bot %d 整理记忆失败: %v", job.BotID, err)
+		if ctx.Err() != nil {
+			logger.Debug("整理记忆已中止", "err", err)
+		} else {
+			logger.Warn("整理记忆失败", "err", err)
+		}
 	}
+	logger.Debug("bot 任务执行结束", "duration", time.Since(started))
 }
 
 // Stop 掐断正在跑的那条（排队中的不动）。
 func (sv *BotService) Stop(ctx context.Context, userID, botID int64) error {
+	slog.Info("收到停止 bot 请求", "userID", userID, "botID", botID)
 	sv.queue.Cancel(botID)
 	return nil
 }
@@ -171,7 +219,7 @@ func (sv *BotService) publish(ctx context.Context, ev core.ChatEvent) {
 			},
 		}}})
 		if err != nil {
-			log.Printf("bot %d 序列化 tool_call 失败: %v", botID, err)
+			slog.Error("序列化工具调用失败", "botID", botID, "toolCallID", ev.ToolCall.ID, "err", err)
 			return
 		}
 		chatHistory.Payload = payload
@@ -179,7 +227,7 @@ func (sv *BotService) publish(ctx context.Context, ev core.ChatEvent) {
 		// 工具结果是一个 openai 消息联合体，拆出正文和 tool_call_id 分开存
 		content, callID := core.ToolResultOf(ev.ToolResult)
 		if callID == "" {
-			log.Printf("bot %d 工具结果缺少 tool_call_id，丢弃", botID)
+			slog.Warn("工具结果缺少 tool_call_id，丢弃", "botID", botID, "tool", ev.ToolName)
 			return
 		}
 		chatHistory.Role = RoleTool
@@ -195,7 +243,7 @@ func (sv *BotService) publish(ctx context.Context, ev core.ChatEvent) {
 	}
 
 	if err := sv.repo.AppendHistory(ctx, &chatHistory); err != nil {
-		log.Printf("bot %d 追加对话历史失败: %v", botID, err)
+		slog.Error("追加对话历史失败", "botID", botID, "eventType", ev.Type, "err", err)
 	}
 }
 
@@ -243,6 +291,11 @@ func displayPayload(ev core.ChatEvent) string {
 func (sv *BotService) transcript(ctx context.Context, botID int64) string {
 	rows, err := sv.repo.ListHistory(ctx, botID, 20)
 	if err != nil {
+		if ctx.Err() != nil {
+			slog.Debug("读取记忆整理对话已中止", "botID", botID, "err", err)
+		} else {
+			slog.Warn("读取记忆整理对话失败", "botID", botID, "err", err)
+		}
 		return ""
 	}
 	var b strings.Builder
@@ -264,6 +317,7 @@ func (sv *BotService) transcript(ctx context.Context, botID int64) string {
 func (sv *BotService) LoadPrompts(ctx context.Context, userID, botID int64, limit int) ([]core.ChatEventVO, []agent.Prompt, error) {
 	rows, err := sv.repo.ListHistory(ctx, botID, limit)
 	if err != nil {
+		slog.Error("加载对话历史失败", "userID", userID, "botID", botID, "limit", limit, "err", err)
 		return nil, nil, err
 	}
 	// 截断可能刚好切在一轮工具调用中间：开头孤立的 tool 消息没了对应的 tool_call，模型会直接报错
@@ -276,6 +330,7 @@ func (sv *BotService) LoadPrompts(ctx context.Context, userID, botID int64, limi
 	for _, row := range rows {
 		vo, prompt, err := rowToPrompt(row)
 		if err != nil {
+			slog.Error("转换对话历史失败", "botID", botID, "historyID", row.ID, "err", err)
 			return nil, nil, err
 		}
 		if vo != nil { // system 消息不显示在聊天记录里

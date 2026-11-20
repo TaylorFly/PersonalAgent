@@ -2,7 +2,7 @@ package bot
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"time"
 
 	"gin-learn/internal/agent/queue"
@@ -10,7 +10,7 @@ import (
 	"github.com/robfig/cron/v3"
 )
 
-// tickEvery 是轮询间隔。cron 最小粒度是分钟，30 秒足够不迟到。
+// tickEvery 是轮询间隔，三种提醒到期后都等下一次扫描入队。
 const tickEvery = 30 * time.Second
 
 // Scheduler 每隔半分钟扫一次 bot_tasks，到点的任务推进 next_run_at 后塞进队列。
@@ -29,11 +29,13 @@ func NewScheduler(repo *BotRepository, svc *BotService) *Scheduler {
 func (s *Scheduler) Run(ctx context.Context) {
 	ticker := time.NewTicker(tickEvery)
 	defer ticker.Stop()
+	slog.Info("定时任务调度器启动", "interval", tickEvery)
 
 	s.Tick(ctx)
 	for {
 		select {
 		case <-ctx.Done():
+			slog.Info("定时任务调度器停止", "err", ctx.Err())
 			return
 		case <-ticker.C:
 			s.Tick(ctx)
@@ -46,8 +48,11 @@ func (s *Scheduler) Tick(ctx context.Context) {
 	now := time.Now()
 	tasks, err := s.repo.DueTasks(ctx, now, 20)
 	if err != nil {
-		log.Printf("扫描定时任务失败: %v", err)
+		slog.Error("扫描定时任务失败", "err", err)
 		return
+	}
+	if len(tasks) > 0 {
+		slog.Debug("扫描到到期任务", "count", len(tasks))
 	}
 
 	for _, task := range tasks {
@@ -58,7 +63,7 @@ func (s *Scheduler) Tick(ctx context.Context) {
 		if task.Cron != "" {
 			spec, err := cron.ParseStandard(task.Cron)
 			if err != nil {
-				log.Printf("任务 %d 的 cron %q 不合法，跳过: %v", task.ID, task.Cron, err)
+				slog.Warn("定时任务 cron 不合法，跳过", "taskID", task.ID, "botID", task.BotID, "cron", task.Cron, "err", err)
 				continue
 			}
 			next, enabled = spec.Next(now), true
@@ -67,17 +72,20 @@ func (s *Scheduler) Tick(ctx context.Context) {
 		// 抢锁失败说明别的 tick/别的进程已经处理了这条
 		ok, err := s.repo.AdvanceTask(ctx, task.ID, task.NextRunAt, next, enabled)
 		if err != nil {
-			log.Printf("推进任务 %d 失败: %v", task.ID, err)
+			slog.Error("推进定时任务失败", "taskID", task.ID, "botID", task.BotID, "err", err)
 			continue
 		}
 		if !ok {
+			slog.Debug("定时任务已被其他调度器处理，跳过", "taskID", task.ID, "botID", task.BotID)
 			continue
 		}
 
 		job := queue.Job{BotID: task.BotID, UserID: task.UserID, Source: SourceCron, Content: task.Prompt}
 		if err := s.svc.enqueue(ctx, job); err != nil {
 			// 队列满就算了，这一次跳过，等下一个周期
-			log.Printf("任务 %d 入队失败: %v", task.ID, err)
+			slog.Error("定时任务入队失败，本次跳过", "taskID", task.ID, "botID", task.BotID, "err", err)
+		} else {
+			slog.Debug("定时任务调度完成", "taskID", task.ID, "botID", task.BotID, "nextRunAt", next, "enabled", enabled)
 		}
 	}
 }

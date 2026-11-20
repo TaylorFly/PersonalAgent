@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
-	"gin-learn/internal/agent/queue"
 	"gin-learn/internal/agent/tools"
 
 	"github.com/robfig/cron/v3"
@@ -26,14 +26,14 @@ const remindDesc = "给用户设一个提醒。用户说“提醒我”“明天
 	"设好后到点会自动跑一轮，把 prompt 当作对话发给你自己，你再回复用户。"
 
 // RegisterRemind 把 remind 挂到这一轮的 registry 上。
-// 工具在宿主侧写库或投递消息，不进入沙箱。
+// 工具在宿主侧写库，不进入沙箱。
 func (sv *BotService) RegisterRemind(botID int64, reg *tools.Registry) {
 	reg.Add("remind", remindDesc, func(ctx context.Context, in remindArgs) (string, error) {
 		return sv.addTask(ctx, botID, in)
 	})
 }
 
-// addTask 将延迟提醒交给 MQ，其余任务落库后由 Scheduler 调度。
+// addTask 将三种提醒统一落库，由 Scheduler 到期后入队。
 func (sv *BotService) addTask(ctx context.Context, botID int64, in remindArgs) (string, error) {
 	at, cronExpr, delayExpr := strings.TrimSpace(in.At), strings.TrimSpace(in.Cron), strings.TrimSpace(in.Delay)
 	if strings.TrimSpace(in.Prompt) == "" {
@@ -53,19 +53,6 @@ func (sv *BotService) addTask(ctx context.Context, botID int64, in remindArgs) (
 	if err != nil {
 		return "", err
 	}
-	if delayExpr != "" {
-		delay, err := time.ParseDuration(delayExpr)
-		if err != nil {
-			return "", errors.New("delay 格式不合法，用 30m、2h、10s 这样的时长")
-		}
-		when := time.Now().Add(delay)
-		job := queue.Job{BotID: botID, UserID: bot.UserID, Source: SourceCron, Content: in.Prompt}
-		if err := sv.queue.PushDelayed(ctx, job, delay); err != nil {
-			return "", err
-		}
-		return "已设好，下次触发：" + when.Format("2006-01-02 15:04"), nil
-	}
-
 	task := BotTask{BotID: botID, UserID: bot.UserID, Prompt: in.Prompt, Enabled: true}
 
 	switch {
@@ -75,6 +62,15 @@ func (sv *BotService) addTask(ctx context.Context, botID int64, in remindArgs) (
 			return "", err
 		}
 		task.NextRunAt = when
+	case delayExpr != "":
+		delay, err := time.ParseDuration(delayExpr)
+		if err != nil {
+			return "", errors.New("delay 格式不合法，用 30m、2h、10s 这样的时长")
+		}
+		if delay <= 0 {
+			return "", errors.New("delay 必须大于零")
+		}
+		task.NextRunAt = time.Now().Add(delay) // cron 留空，和 at 一样只执行一次。
 	default:
 		spec, err := cron.ParseStandard(cronExpr)
 		if err != nil {
@@ -88,6 +84,7 @@ func (sv *BotService) addTask(ctx context.Context, botID int64, in remindArgs) (
 	if err := sv.repo.CreateTask(ctx, &task); err != nil {
 		return "", err
 	}
+	slog.Info("定时提醒已创建", "taskID", task.ID, "botID", botID, "userID", bot.UserID, "cron", task.Cron, "nextRunAt", task.NextRunAt)
 	return "已设好，下次触发：" + task.NextRunAt.Format("2006-01-02 15:04"), nil
 }
 

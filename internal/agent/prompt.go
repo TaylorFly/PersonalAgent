@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -132,6 +133,9 @@ func ReadMemory(dir string) (soul string, memoryEntries, userEntries []string) {
 	read := func(name string) string {
 		b, err := os.ReadFile(filepath.Join(dir, AgentDir, name))
 		if err != nil {
+			if !os.IsNotExist(err) {
+				slog.Warn("读取记忆文件失败", "dir", dir, "file", name, "err", err)
+			}
 			return ""
 		}
 		return string(b)

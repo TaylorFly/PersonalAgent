@@ -10,7 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -96,6 +96,8 @@ func (a *Agent) compact(ctx context.Context, spec RunSpec, live []Prompt) ([]Pro
 		return live, nil // 没有安全切点，等它再长一点
 	}
 
+	started := time.Now()
+	slog.Debug("开始压缩上下文", "botID", spec.BotID, "messages", cut, "tokensBefore", tokensOf(live))
 	summary, err := a.summarize(ctx, previous, items[:cut])
 	if err != nil {
 		return live, err
@@ -104,7 +106,7 @@ func (a *Agent) compact(ctx context.Context, spec RunSpec, live []Prompt) ([]Pro
 		return live, err
 	}
 
-	log.Printf("bot %d 压缩 %d 条消息 → 摘要 %d 字", spec.BotID, cut, len([]rune(summary)))
+	slog.Info("上下文压缩完成", "botID", spec.BotID, "messages", cut, "summaryChars", len([]rune(summary)), "tokensBefore", tokensOf(live), "duration", time.Since(started))
 	return messages(spec.Workspace, summary, items[cut:], ""), nil
 }
 

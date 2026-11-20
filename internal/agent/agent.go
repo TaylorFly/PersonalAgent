@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"time"
+
 	"gin-learn/internal/agent/core"
 	"gin-learn/internal/agent/tools"
 
@@ -81,7 +84,7 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 		prompts = messages(runSpec.Workspace, summary, items, runSpec.Question)
 	}
 
-	for range maxSteps {
+	for step := range maxSteps {
 		// 每步之前给压缩一次机会：真正堆上下文的是循环里的工具结果
 		next, err := a.compact(ctx, runSpec, prompts)
 		if err != nil {
@@ -89,6 +92,8 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 		}
 		prompts = next
 
+		slog.Debug("开始调用模型", "botID", botID, "model", a.credential.Model, "step", step+1)
+		started := time.Now()
 		resp, err := a.client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
 			Model:    a.credential.Model,
 			Messages: prompts,
@@ -102,6 +107,7 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 		}
 
 		msg := resp.Choices[0].Message
+		slog.Debug("模型调用完成", "botID", botID, "model", a.credential.Model, "step", step+1, "duration", time.Since(started), "toolCalls", len(msg.ToolCalls))
 		prompts = append(prompts, msg.ToParam()) // 回填 assistant（可能带 tool_calls）
 
 		if len(msg.ToolCalls) == 0 {
@@ -111,10 +117,14 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 
 		for _, tc := range msg.ToolCalls {
 			emit(core.NewToolCall(tc, botID))
+			started := time.Now()
 			out, err := reg.Run(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
 
 			if err != nil {
+				slog.Warn("工具调用失败", "botID", botID, "tool", tc.Function.Name, "toolCallID", tc.ID, "duration", time.Since(started), "err", err)
 				out = "ERROR: " + err.Error() // 错误回给模型，让它自己改
+			} else {
+				slog.Debug("工具调用完成", "botID", botID, "tool", tc.Function.Name, "toolCallID", tc.ID, "duration", time.Since(started))
 			}
 			emit(core.NewToolResult(tc.Function.Name, openai.ToolMessage(out, tc.ID), botID))
 			// 进 prompt 的那份要截断（事件和库里保留全文），否则一次 ls 就能把上下文撑爆
