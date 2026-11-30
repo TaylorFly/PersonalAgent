@@ -12,7 +12,7 @@ func TestLaneSerialAndIdleExit(t *testing.T) {
 	var running, maxConcurrent int32
 	done := make(chan struct{}, 4)
 
-	q := New(4, func(ctx context.Context, job Job) {
+	q := New(4, 30*time.Millisecond, func(ctx context.Context, job Job) {
 		n := atomic.AddInt32(&running, 1)
 		for {
 			old := atomic.LoadInt32(&maxConcurrent)
@@ -23,8 +23,7 @@ func TestLaneSerialAndIdleExit(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		atomic.AddInt32(&running, -1)
 		done <- struct{}{}
-	})
-	q.idle = 30 * time.Millisecond
+	}, nil)
 
 	for i := 0; i < 3; i++ {
 		if err := q.Push(Job{BotID: 1}); err != nil {
@@ -71,11 +70,10 @@ func TestPushReturnsBusyWhenFull(t *testing.T) {
 	block := make(chan struct{})
 	started := make(chan struct{}, 1)
 
-	q := New(1, func(ctx context.Context, job Job) {
+	q := New(1, time.Minute, func(ctx context.Context, job Job) {
 		started <- struct{}{}
 		<-block
-	})
-	q.idle = time.Minute
+	}, nil)
 	defer close(block)
 
 	if err := q.Push(Job{BotID: 1}); err != nil {
@@ -90,5 +88,34 @@ func TestPushReturnsBusyWhenFull(t *testing.T) {
 	}
 	if err := q.Push(Job{BotID: 1}); err != ErrBusy {
 		t.Fatalf("队列满了应返回 ErrBusy，实际 %v", err)
+	}
+}
+
+// lane 空闲超时后应触发 onIdle 回调，且回调必须在已跑完的 job 之后串行执行。
+func TestLaneOnIdleCallback(t *testing.T) {
+	var jobDone atomic.Bool
+	idleCalled := make(chan int64, 1)
+
+	q := New(2, 30*time.Millisecond, func(ctx context.Context, job Job) {
+		time.Sleep(15 * time.Millisecond)
+		jobDone.Store(true)
+	}, func(botID int64) {
+		if !jobDone.Load() {
+			t.Error("onIdle 在 job 完成前被调用")
+		}
+		idleCalled <- botID
+	})
+
+	if err := q.Push(Job{BotID: 7}); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+
+	select {
+	case got := <-idleCalled:
+		if got != 7 {
+			t.Fatalf("onIdle got botID=%d, want 7", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 onIdle 回调超时")
 	}
 }

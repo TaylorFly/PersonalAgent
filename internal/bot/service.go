@@ -16,19 +16,25 @@ import (
 	"gin-learn/internal/agent/queue"
 	"gin-learn/internal/agent/sandbox"
 	"gin-learn/internal/agent/tools"
+	"gin-learn/internal/cluster"
 
 	"github.com/openai/openai-go/v3"
 )
 
 type BotService struct {
-	repo  *BotRepository
-	agent *agent.Agent
-	bus   *core.EventBus
-	queue *queue.RabbitMQ
+	repo      *BotRepository
+	agent     *agent.Agent
+	bus       *core.EventBus
+	queue     *queue.RabbitMQ
+	sandboxes *sandbox.Manager
+	coord     *cluster.Coordinator
 }
 
 // 全局同时跑几个 bot；单个 bot 内部因为队列本身就是串行的。
-const defaultRunConcurrency = 4
+const (
+	defaultRunConcurrency     = 4
+	defaultSandboxIdleTimeout = 10 * time.Minute
+)
 
 // runConcurrency 读 RUN_CONCURRENCY，非法值退回默认值。
 func runConcurrency() int {
@@ -48,13 +54,41 @@ func runConcurrency() int {
 	return n
 }
 
-func NewBotService(repo *BotRepository, agent *agent.Agent, bus *core.EventBus, mq *queue.RabbitMQ) *BotService {
-	return &BotService{repo: repo, agent: agent, bus: bus, queue: mq}
+// sandboxIdleTimeout 读 SANDBOX_IDLE_TIMEOUT，非法值退回默认值。
+func sandboxIdleTimeout() time.Duration {
+	value := strings.TrimSpace(os.Getenv("SANDBOX_IDLE_TIMEOUT"))
+	if value == "" {
+		return defaultSandboxIdleTimeout
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d <= 0 {
+		slog.Warn("SANDBOX_IDLE_TIMEOUT 不合法，使用默认休眠超时", "value", value, "timeout", defaultSandboxIdleTimeout, "err", err)
+		return defaultSandboxIdleTimeout
+	}
+	return d
 }
 
-// RunJobs 启动 RabbitMQ 消费者，实际执行仍复用 RunJob。
+func NewBotService(
+	repo *BotRepository,
+	agent *agent.Agent,
+	bus *core.EventBus,
+	mq *queue.RabbitMQ,
+	sandboxes *sandbox.Manager,
+	coord *cluster.Coordinator,
+) *BotService {
+	return &BotService{
+		repo:      repo,
+		agent:     agent,
+		bus:       bus,
+		queue:     mq,
+		sandboxes: sandboxes,
+		coord:     coord,
+	}
+}
+
+// RunJobs 启动 RabbitMQ 消费者，实际执行仍复用 RunJob；空闲超时后回调 HibernateBot 归档休眠。
 func (sv *BotService) RunJobs(ctx context.Context) error {
-	return sv.queue.Run(ctx, runConcurrency(), sv.RunJob)
+	return sv.queue.Run(ctx, runConcurrency(), sandboxIdleTimeout(), sv.RunJob, sv.HibernateBot)
 }
 
 func (sv *BotService) CreateBot(ctx context.Context, userID int64, botName string) (*Bot, error) {
@@ -135,18 +169,13 @@ func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
 		sv.publish(ctx, core.ChatEvent{Type: core.EventUser, Answer: job.Content, BotID: job.BotID})
 	}
 
-	// 创建/打开 sandbox，传入默认的三个Memory
-	box, err := sandbox.Start(ctx, strconv.FormatUint(uint64(job.BotID), 10), agent.MemorySeed())
+	// 获取或冷启动恢复容器；对话结束后不销毁容器，留给高频多轮对话直接复用
+	box, err := sv.sandboxes.Acquire(ctx, strconv.FormatInt(job.BotID, 10))
 	if err != nil {
 		logger.Error("启动沙箱失败", "err", err)
 		sv.publish(ctx, core.NewError(errors.New("启动沙箱失败"), job.BotID))
 		return
 	}
-	defer func() {
-		if err := box.Close(); err != nil {
-			logger.Warn("关闭沙箱失败", "err", err)
-		}
-	}()
 
 	// tools
 	reg := tools.NewSandboxRegistry(box)
@@ -192,11 +221,25 @@ func (sv *BotService) RunJob(ctx context.Context, job queue.Job) {
 	logger.Debug("bot 任务执行结束", "duration", time.Since(started))
 }
 
-// Stop 掐断正在跑的那条（排队中的不动）。
+// HibernateBot 在会话空闲超时后触发：销毁容器、打包上传 OSS、清理本地目录并释放节点映射。
+func (sv *BotService) HibernateBot(botID int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	sessionID := strconv.FormatInt(botID, 10)
+	if err := sv.sandboxes.Hibernate(ctx, sessionID); err != nil {
+		slog.Error("休眠 bot 沙箱失败，保留本地目录与路由", "botID", botID, "err", err)
+		return
+	}
+	if err := sv.coord.ReleaseBot(ctx, botID); err != nil {
+		slog.Warn("释放 bot 节点映射失败", "botID", botID, "err", err)
+	}
+}
+
+// Stop 通过 Redis Pub/Sub 广播停止指令，使实际持有该 bot 的节点中断当前任务。
 func (sv *BotService) Stop(ctx context.Context, userID, botID int64) error {
 	slog.Info("收到停止 bot 请求", "userID", userID, "botID", botID)
-	sv.queue.Cancel(botID)
-	return nil
+	return sv.coord.PublishCancel(ctx, botID)
 }
 
 // publish 把一次 agent 事件推给前端，并落进 chat_history。

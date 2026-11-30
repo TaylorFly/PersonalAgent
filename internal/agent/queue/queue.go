@@ -29,21 +29,27 @@ type Job struct {
 }
 
 type Queue struct {
-	run  func(context.Context, Job)
-	sem  chan struct{} // 控制全局并发上限，作用就类似信号量，用struct{}就是因为它不占额外的内存
-	idle time.Duration // 一条 lane 空闲多久后退出，测试里可以调小
+	run    func(context.Context, Job)
+	sem    chan struct{} // 控制全局并发上限，作用就类似信号量，用struct{}就是因为它不占额外的内存
+	idle   time.Duration // 一条 lane 空闲多久后退出，测试里可以调小
+	onIdle func(botID int64)
 
 	mu      sync.Mutex
 	lanes   map[int64]chan Job
 	cancels map[int64]context.CancelFunc
 }
 
-// New 创建一个队列。concurrency 是全局同时跑几个 bot 的上限。
-func New(concurrency int, run func(context.Context, Job)) *Queue {
+// New 创建一个队列。concurrency 是全局同时跑几个 bot 的上限；
+// idle <= 0 时使用默认空闲超时时间；onIdle 可为 nil。
+func New(concurrency int, idle time.Duration, run func(context.Context, Job), onIdle func(botID int64)) *Queue {
+	if idle <= 0 {
+		idle = laneIdle
+	}
 	return &Queue{
 		run:     run, // 真正执行job的方法
 		sem:     make(chan struct{}, concurrency),
-		idle:    laneIdle,                 // 一个lane经过5min空闲会被销毁
+		idle:    idle,
+		onIdle:  onIdle,
 		lanes:   make(map[int64]chan Job), // 英文为“车道”，每个Bot是串行的，很像车流，取出一个跑完，再跑下一个
 		cancels: make(map[int64]context.CancelFunc),
 	}
@@ -83,7 +89,7 @@ func (q *Queue) Cancel(botID int64) {
 
 // laneIdle 一条 lane 空闲多久后退出。不退的话每个用过的 bot 都会留一条
 // 永远阻塞在 range 上的 goroutine（range 只在通道 close 后才结束，而我们从没关过它）。
-const laneIdle = 5 * time.Minute
+const laneIdle = 10 * time.Minute
 
 // lane 是一个 bot 的串行 worker：取出一个、跑完、再取下一个。
 func (q *Queue) lane(botID int64, ch chan Job) {
@@ -93,13 +99,30 @@ func (q *Queue) lane(botID int64, ch chan Job) {
 	for {
 		select {
 		case job := <-ch:
-			idle.Stop()
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
 			q.handle(botID, job)
 			idle.Reset(q.idle)
 
 		case <-idle.C:
-			// 和 Push 抢同一把锁：拿到锁时通道还是空的，说明这期间没人塞新 job，
-			// 才能安全地把 map 里的 lane 摘掉并退出。
+			q.mu.Lock()
+			if len(ch) > 0 || q.lanes[botID] != ch {
+				q.mu.Unlock()
+				idle.Reset(q.idle)
+				continue
+			}
+			q.mu.Unlock()
+
+			// 在摘除 lane 之前于本 goroutine 内执行休眠回调，保证同 bot 的休眠与下次执行严格串行
+			if q.onIdle != nil {
+				q.onIdle(botID)
+			}
+
+			// 休眠期间若没有新消息塞入，则安全摘除 lane 并退出；若有新消息到达则继续处理
 			q.mu.Lock()
 			if len(ch) == 0 && q.lanes[botID] == ch {
 				delete(q.lanes, botID)

@@ -7,28 +7,37 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 const (
-	botJobsExchange   = "bot.jobs.exchange"
-	botJobsQueue      = "bot.jobs.queue"
-	botJobsRoutingKey = "bot.jobs.run"
+	botJobsExchange    = "bot.jobs.exchange"
+	botNodeQueuePrefix = "bot.jobs.node."
 )
 
-// RabbitMQ 负责持久化任务，Queue 继续负责同一 Bot 串行执行和取消运行中的任务。
+// NodeRouter 负责将 botID 解析到具体的工作节点 ID。
+type NodeRouter interface {
+	NodeID() string
+	ResolveNode(ctx context.Context, botID int64) (string, error)
+}
+
+// RabbitMQ 负责按节点专属队列投递任务，本地 Queue 继续保证同 Bot 串行与取消执行。
 type RabbitMQ struct {
 	conn      *amqp.Connection
 	publisher *amqp.Channel
 	consumer  *amqp.Channel
+	router    NodeRouter
+	queueName string
 
+	pubMu    sync.Mutex // amqp.Channel 非并发安全，发布与确认需加锁保护
 	mu       sync.RWMutex
 	executor *Queue
 }
 
-// 创建MQ: conn/交换机/Queue
-func NewRabbitMQ(url string) (_ *RabbitMQ, err error) {
+// NewRabbitMQ 初始化 MQ 连接并声明当前节点专属的任务队列（routingKey = router.NodeID()）。
+func NewRabbitMQ(url string, router NodeRouter) (_ *RabbitMQ, err error) {
 	conn, err := amqp.Dial(url)
 	if err != nil {
 		return nil, fmt.Errorf("连接 RabbitMQ: %w", err)
@@ -50,34 +59,50 @@ func NewRabbitMQ(url string) (_ *RabbitMQ, err error) {
 		return nil, fmt.Errorf("创建消费频道: %w", err)
 	}
 
+	nodeID := router.NodeID()
+	queueName := botNodeQueuePrefix + nodeID
+
 	if err = publisher.ExchangeDeclare(botJobsExchange, "direct", true, false, false, false, nil); err != nil {
 		return nil, fmt.Errorf("声明任务交换机: %w", err)
 	}
-	if _, err = publisher.QueueDeclare(botJobsQueue, true, false, false, false, nil); err != nil {
-		return nil, fmt.Errorf("声明任务队列: %w", err)
+	if _, err = publisher.QueueDeclare(queueName, true, false, false, false, nil); err != nil {
+		return nil, fmt.Errorf("声明节点任务队列 %q: %w", queueName, err)
 	}
-	if err = publisher.QueueBind(botJobsQueue, botJobsRoutingKey, botJobsExchange, false, nil); err != nil {
-		return nil, fmt.Errorf("绑定任务队列: %w", err)
+	if err = publisher.QueueBind(queueName, nodeID, botJobsExchange, false, nil); err != nil {
+		return nil, fmt.Errorf("绑定节点任务队列 %q: %w", queueName, err)
 	}
 	if err = publisher.Confirm(false); err != nil {
 		return nil, fmt.Errorf("开启发布确认: %w", err)
 	}
 
-	return &RabbitMQ{conn: conn, publisher: publisher, consumer: consumer}, nil
+	return &RabbitMQ{
+		conn:      conn,
+		publisher: publisher,
+		consumer:  consumer,
+		router:    router,
+		queueName: queueName,
+	}, nil
 }
 
-// Push 发布持久化消息并等待 Broker 确认；业务层仍然只负责入队。
+// Push 先通过 NodeRouter 确定 bot 归属的目标节点，再以目标节点 ID 作为 routingKey 投递到其专属队列。
 func (q *RabbitMQ) Push(ctx context.Context, job Job) error {
+	targetNode, err := q.router.ResolveNode(ctx, job.BotID)
+	if err != nil {
+		return fmt.Errorf("解析任务目标节点失败: %w", err)
+	}
+
 	body, err := json.Marshal(job)
 	if err != nil {
 		return fmt.Errorf("序列化任务: %w", err)
 	}
 
-	// 这里返回一条确认对象，如果RabbitMQ确认接受该消息，会ACK一下，此时confirm.wait会收到
+	q.pubMu.Lock()
+	defer q.pubMu.Unlock()
+
 	confirm, err := q.publisher.PublishWithDeferredConfirmWithContext(
 		ctx,
 		botJobsExchange,
-		botJobsRoutingKey,
+		targetNode,
 		false,
 		false,
 		amqp.Publishing{
@@ -89,7 +114,6 @@ func (q *RabbitMQ) Push(ctx context.Context, job Job) error {
 	if err != nil {
 		return fmt.Errorf("发布任务: %w", err)
 	}
-	// 这里会阻塞直到RabbitMQ ACK该消息
 	acked, err := confirm.WaitContext(ctx)
 	if err != nil {
 		return fmt.Errorf("等待发布确认: %w", err)
@@ -97,24 +121,21 @@ func (q *RabbitMQ) Push(ctx context.Context, job Job) error {
 	if !acked {
 		return errors.New("RabbitMQ 拒绝了任务消息")
 	}
-	slog.Debug("RabbitMQ 已确认任务发布", "botID", job.BotID, "userID", job.UserID, "source", job.Source, "routingKey", botJobsRoutingKey)
+	slog.Debug("RabbitMQ 已确认任务发布", "botID", job.BotID, "userID", job.UserID, "source", job.Source, "targetNode", targetNode)
 	return nil
 }
 
-// Run 消费 RabbitMQ 中的任务，再交给现有 Queue 调度和执行。
-// concurrency: 全局同时跑几个bot, MQ的prefetch设置为concurrency
-// run：service传来的真正执行job的方法，调用bot对应的agent处理
-func (q *RabbitMQ) Run(ctx context.Context, concurrency int, run func(context.Context, Job)) error {
-	// 创建一个queue,包含很多lane,可以用来调度job
-	executor := New(concurrency, func(ctx context.Context, job Job) {
+// Run 消费本节点专属队列中的任务，交由本地 Queue 按 bot 串行调度执行，并在空闲时回调 onIdle 休眠容器。
+func (q *RabbitMQ) Run(ctx context.Context, concurrency int, idleTimeout time.Duration, run func(context.Context, Job), onIdle func(botID int64)) error {
+	executor := New(concurrency, idleTimeout, func(ctx context.Context, job Job) {
 		defer func() {
 			if job.done != nil {
-				// job.done会Ack,也就是agent执行完成之后可以继续处理
 				job.done()
 			}
 		}()
 		run(ctx, job)
-	})
+	}, onIdle)
+
 	q.mu.Lock()
 	q.executor = executor
 	q.mu.Unlock()
@@ -122,11 +143,12 @@ func (q *RabbitMQ) Run(ctx context.Context, concurrency int, run func(context.Co
 	if err := q.consumer.Qos(concurrency, 0, false); err != nil {
 		return fmt.Errorf("设置消费并发数: %w", err)
 	}
-	deliveries, err := q.consumer.Consume(botJobsQueue, "bot-worker", false, false, false, false, nil)
+	consumerTag := "bot-worker-" + q.router.NodeID()
+	deliveries, err := q.consumer.Consume(q.queueName, consumerTag, false, false, false, false, nil)
 	if err != nil {
 		return fmt.Errorf("启动任务消费者: %w", err)
 	}
-	slog.Info("RabbitMQ 任务消费者启动", "queue", botJobsQueue, "concurrency", concurrency)
+	slog.Info("RabbitMQ 节点任务消费者启动", "queue", q.queueName, "concurrency", concurrency, "idleTimeout", idleTimeout)
 
 	for {
 		select {
@@ -147,7 +169,6 @@ func dispatch(executor *Queue, delivery amqp.Delivery) {
 	var job Job
 	if err := json.Unmarshal(delivery.Body, &job); err != nil {
 		slog.Warn("丢弃无法解析的任务", "deliveryTag", delivery.DeliveryTag, "err", err)
-		// 任务无法解析，无需放回mq，直接丢弃即可。
 		if nackErr := delivery.Nack(false, false); nackErr != nil {
 			slog.Error("拒绝无法解析的任务失败", "deliveryTag", delivery.DeliveryTag, "err", nackErr)
 		}
