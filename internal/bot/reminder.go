@@ -25,16 +25,21 @@ const remindDesc = "给用户设一个提醒。用户说“提醒我”“明天
 	"指定时间填 at（RFC3339，必须晚于当前时间），重复提醒填 cron，延迟提醒填 delay（例如 30m），三者只能填一个。" +
 	"设好后到点会自动跑一轮，把 prompt 当作对话发给你自己，你再回复用户。"
 
-// RegisterRemind 把 remind 挂到这一轮的 registry 上。
+type taskStore interface {
+	GetBot(ctx context.Context, botID int64) (*Bot, error)
+	CreateTask(ctx context.Context, task *BotTask) error
+}
+
+// registerRemind 把 remind 挂到这一轮的 registry 上。
 // 工具在宿主侧写库，不进入沙箱。
-func (sv *BotService) RegisterRemind(botID int64, reg *tools.Registry) {
+func registerRemind(store taskStore, botID int64, reg *tools.Registry) {
 	reg.Add("remind", remindDesc, func(ctx context.Context, in remindArgs) (string, error) {
-		return sv.addTask(ctx, botID, in)
+		return addTask(ctx, store, botID, in)
 	})
 }
 
 // addTask 将三种提醒统一落库，由 Scheduler 到期后入队。
-func (sv *BotService) addTask(ctx context.Context, botID int64, in remindArgs) (string, error) {
+func addTask(ctx context.Context, store taskStore, botID int64, in remindArgs) (string, error) {
 	at, cronExpr, delayExpr := strings.TrimSpace(in.At), strings.TrimSpace(in.Cron), strings.TrimSpace(in.Delay)
 	if strings.TrimSpace(in.Prompt) == "" {
 		return "", errors.New("prompt 不能为空")
@@ -49,7 +54,7 @@ func (sv *BotService) addTask(ctx context.Context, botID int64, in remindArgs) (
 		return "", errors.New("at、cron 和 delay 只能填一个")
 	}
 
-	bot, err := sv.repo.GetBot(ctx, botID)
+	bot, err := store.GetBot(ctx, botID)
 	if err != nil {
 		return "", err
 	}
@@ -81,7 +86,7 @@ func (sv *BotService) addTask(ctx context.Context, botID int64, in remindArgs) (
 		task.NextRunAt = spec.Next(time.Now())
 	}
 
-	if err := sv.repo.CreateTask(ctx, &task); err != nil {
+	if err := store.CreateTask(ctx, &task); err != nil {
 		return "", err
 	}
 	slog.Info("定时提醒已创建", "taskID", task.ID, "botID", botID, "userID", bot.UserID, "cron", task.Cron, "nextRunAt", task.NextRunAt)

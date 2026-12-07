@@ -13,17 +13,22 @@ import (
 // tickEvery 是轮询间隔，三种提醒到期后都等下一次扫描入队。
 const tickEvery = 30 * time.Second
 
+type schedulerStore interface {
+	DueTasks(ctx context.Context, now time.Time, limit int) ([]BotTask, error)
+	AdvanceTask(ctx context.Context, taskID int64, expect, next time.Time, enabled bool) (bool, error)
+}
+
 // Scheduler 每隔半分钟扫一次 bot_tasks，到点的任务推进 next_run_at 后塞进队列。
 //
 // 为什么不用 cron 库自带的 in-memory scheduler：那玩意重启就丢，而且以后多副本会重复跑。
 // next_run_at 落库 + CAS 推进，两种情况都安全。
 type Scheduler struct {
-	repo *BotRepository
-	svc  *BotService
+	repo   schedulerStore
+	pusher jobPusher
 }
 
-func NewScheduler(repo *BotRepository, svc *BotService) *Scheduler {
-	return &Scheduler{repo: repo, svc: svc}
+func NewScheduler(repo schedulerStore, pusher jobPusher) *Scheduler {
+	return &Scheduler{repo: repo, pusher: pusher}
 }
 
 func (s *Scheduler) Run(ctx context.Context) {
@@ -81,11 +86,11 @@ func (s *Scheduler) Tick(ctx context.Context) {
 		}
 
 		job := queue.Job{BotID: task.BotID, UserID: task.UserID, Source: SourceCron, Content: task.Prompt}
-		if err := s.svc.enqueue(ctx, job); err != nil {
+		if err := s.pusher.Push(ctx, job); err != nil {
 			// 队列满就算了，这一次跳过，等下一个周期
 			slog.Error("定时任务入队失败，本次跳过", "taskID", task.ID, "botID", task.BotID, "err", err)
 		} else {
-			slog.Debug("定时任务调度完成", "taskID", task.ID, "botID", task.BotID, "nextRunAt", next, "enabled", enabled)
+			slog.Info("定时任务已入队", "taskID", task.ID, "botID", task.BotID, "userID", task.UserID, "nextRunAt", next, "enabled", enabled)
 		}
 	}
 }

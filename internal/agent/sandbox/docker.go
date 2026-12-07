@@ -61,10 +61,30 @@ type Docker struct {
 	mu     sync.Mutex // 同一会话的命令串行执行
 }
 
+// Options 控制容器镜像与宿主机工作区根目录，留空时回退默认值。
+type Options struct {
+	Image   string
+	BaseDir string
+}
+
+func (o Options) image() string {
+	if o.Image != "" {
+		return o.Image
+	}
+	return defaultImage
+}
+
+func (o Options) baseDir() string {
+	if o.BaseDir != "" {
+		return o.BaseDir
+	}
+	return defaultBaseDir
+}
+
 // Start 起一个新容器。sessionID 决定容器名和宿主机 workspace 目录。
 // seed 是首次创建时写进 workspace 的文件（key 为相对路径，已存在的跳过、永不覆盖）。
-func Start(ctx context.Context, sessionID string, seed map[string]string) (*Docker, error) {
-	hostWS, err := workspacePath(sessionID) // 宿主机侧的工作区目录
+func Start(ctx context.Context, sessionID string, seed map[string]string, opts Options) (*Docker, error) {
+	hostWS, err := workspacePath(opts.baseDir(), sessionID) // 宿主机侧的工作区目录
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +110,7 @@ func Start(ctx context.Context, sessionID string, seed map[string]string) (*Dock
 		"--user", "1000:1000",
 		"--workdir", Workspace,
 		"-v", hostWS + ":" + Workspace + ":rw",
-		envOr("SANDBOX_IMAGE", defaultImage), "sleep", "infinity",
+		opts.image(), "sleep", "infinity",
 	}
 	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("启动沙箱失败: %v: %s", err, strings.TrimSpace(string(out)))
@@ -175,11 +195,10 @@ func containerName(sessionID string) string {
 	return "agent-sbx-" + safeName(sessionID)
 }
 
-func workspacePath(sessionID string) (string, error) {
-	dir := envOr("SANDBOX_DIR", defaultBaseDir) // 宿主机上用来存放实际数据的路径
-	abs, err := filepath.Abs(dir)
+func workspacePath(baseDir, sessionID string) (string, error) {
+	abs, err := filepath.Abs(baseDir)
 	if err != nil {
-		return "", fmt.Errorf("解析 SANDBOX_DIR %q: %w", dir, err)
+		return "", fmt.Errorf("解析沙箱目录 %q: %w", baseDir, err)
 	}
 	return filepath.Join(abs, safeName(sessionID)), nil
 }
@@ -195,13 +214,6 @@ func safeName(s string) string {
 		return "default"
 	}
 	return cleaned
-}
-
-func envOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
 }
 
 // seedDir 写入初始记忆文件；已存在的文件跳过，避免覆盖会话恢复后的内容。

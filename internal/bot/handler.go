@@ -65,7 +65,7 @@ func (h *BotHandler) RemoveBot(c *gin.Context) {
 func (h *BotHandler) History(c *gin.Context) {
 	botID := middleware.BotID(c)
 	userID := middleware.UserID(c)
-	vos, _, err := h.service.LoadPrompts(c.Request.Context(), userID, botID, -1) // -1 = 全部
+	vos, err := h.service.History(c.Request.Context(), userID, botID, -1) // -1 = 全部
 	switch {
 	case errors.Is(err, ErrBotNotFound):
 		c.JSON(404, gin.H{"error": err.Error()})
@@ -110,7 +110,7 @@ func (h *BotHandler) Send(c *gin.Context) {
 	userID := middleware.UserID(c)
 	botID := middleware.BotID(c)
 
-	err := h.service.SendMessage(c.Request.Context(), userID, botID, SourceUser, req.UserPrompt)
+	err := h.service.SendMessage(c.Request.Context(), userID, botID, req.UserPrompt)
 	switch {
 	case errors.Is(err, queue.ErrBusy):
 		c.JSON(429, gin.H{"error": "上一条还在跑，请稍后再发"})

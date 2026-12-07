@@ -1,0 +1,170 @@
+package config
+
+import (
+	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	HTTPAddr    string
+	NodeID      string
+	DatabaseURL string
+	JWTSecret   string
+	RabbitMQURL string
+
+	Redis   RedisConfig
+	OSS     OSSConfig
+	OpenAI  OpenAIConfig
+	Sandbox SandboxConfig
+	Worker  WorkerConfig
+}
+
+type RedisConfig struct {
+	Addr     string
+	Password string
+	DB       int
+}
+
+type OSSConfig struct {
+	Endpoint  string
+	AccessKey string
+	SecretKey string
+	Bucket    string
+	UseSSL    bool
+}
+
+type OpenAIConfig struct {
+	BaseURL string
+	APIKey  string
+	Model   string
+}
+
+type SandboxConfig struct {
+	Image string
+	Dir   string
+}
+
+type WorkerConfig struct {
+	Concurrency int
+	IdleTimeout time.Duration
+}
+
+// Load 一次性从环境变量加载全部服务配置，缺失必填项时返回错误。
+func Load() (*Config, error) {
+	var missing []string
+	require := func(key string) string {
+		v := strings.TrimSpace(os.Getenv(key))
+		if v == "" {
+			missing = append(missing, key)
+		}
+		return v
+	}
+
+	cfg := &Config{
+		HTTPAddr:    envOr("HTTP_ADDR", ":8080"),
+		NodeID:      resolveNodeID(),
+		DatabaseURL: require("DATABASE_URL"),
+		JWTSecret:   require("JWT_SECRET"),
+		RabbitMQURL: strings.TrimSpace(os.Getenv("RABBITMQ_URL")),
+
+		Redis: RedisConfig{
+			Addr:     envOr("REDIS_ADDR", "127.0.0.1:6379"),
+			Password: strings.TrimSpace(os.Getenv("REDIS_PASSWORD")),
+			DB:       envInt("REDIS_DB", 0),
+		},
+		OSS: OSSConfig{
+			Endpoint:  envOr("OSS_ENDPOINT", "127.0.0.1:9000"),
+			AccessKey: envOr("OSS_ACCESS_KEY", "minioadmin"),
+			SecretKey: envOr("OSS_SECRET_KEY", "minioadmin"),
+			Bucket:    envOr("OSS_BUCKET", "gin-learn-workspaces"),
+			UseSSL:    envBool("OSS_USE_SSL", false),
+		},
+		OpenAI: OpenAIConfig{
+			Model:   require("OPENAI_MODEL"),
+			BaseURL: require("OPENAI_BASE_URL"),
+			APIKey:  require("OPENAI_API_KEY"),
+		},
+		Sandbox: SandboxConfig{
+			Image: envOr("SANDBOX_IMAGE", "agent-sandbox:dev"),
+			Dir:   envOr("SANDBOX_DIR", "data/sandboxes"),
+		},
+		Worker: WorkerConfig{
+			Concurrency: envPositiveInt("RUN_CONCURRENCY", 4),
+			IdleTimeout: envPositiveDuration("SANDBOX_IDLE_TIMEOUT", 10*time.Minute),
+		},
+	}
+
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("缺少必要环境变量: %s", strings.Join(missing, ", "))
+	}
+	return cfg, nil
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		slog.Warn("环境变量整数格式不合法，使用默认值", "key", key, "value", raw, "default", fallback, "err", err)
+		return fallback
+	}
+	return n
+}
+
+func envPositiveInt(key string, fallback int) int {
+	n := envInt(key, fallback)
+	if n <= 0 {
+		slog.Warn("环境变量必须大于零，使用默认值", "key", key, "value", n, "default", fallback)
+		return fallback
+	}
+	return n
+}
+
+func envBool(key string, fallback bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		slog.Warn("环境变量布尔格式不合法，使用默认值", "key", key, "value", raw, "default", fallback, "err", err)
+		return fallback
+	}
+	return b
+}
+
+func envPositiveDuration(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		slog.Warn("环境变量时长格式不合法，使用默认值", "key", key, "value", raw, "default", fallback, "err", err)
+		return fallback
+	}
+	return d
+}
+
+func resolveNodeID() string {
+	if id := strings.TrimSpace(os.Getenv("NODE_ID")); id != "" {
+		return id
+	}
+	if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+		return host
+	}
+	return "node-1"
+}

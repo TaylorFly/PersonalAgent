@@ -18,15 +18,17 @@ type WorkspaceStore interface {
 type Manager struct {
 	store WorkspaceStore
 	seed  map[string]string
+	opts  Options
 
 	mu sync.Mutex
 	m  map[string]*Docker
 }
 
-func NewManager(store WorkspaceStore, seed map[string]string) *Manager {
+func NewManager(store WorkspaceStore, seed map[string]string, opts Options) *Manager {
 	return &Manager{
 		store: store,
 		seed:  seed,
+		opts:  opts,
 		m:     make(map[string]*Docker),
 	}
 }
@@ -50,7 +52,7 @@ func (m *Manager) Acquire(ctx context.Context, sessionID string) (*Docker, error
 		m.mu.Unlock()
 	}
 
-	hostWS, err := workspacePath(sessionID)
+	hostWS, err := workspacePath(m.opts.baseDir(), sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +60,7 @@ func (m *Manager) Acquire(ctx context.Context, sessionID string) (*Docker, error
 		return nil, err
 	}
 
-	d, err = Start(ctx, sessionID, m.seed)
+	d, err = Start(ctx, sessionID, m.seed, m.opts)
 	if err != nil {
 		return nil, err
 	}

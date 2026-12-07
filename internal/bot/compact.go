@@ -9,8 +9,14 @@ import (
 	"gin-learn/internal/agent"
 )
 
+type contextStore interface {
+	GetContext(ctx context.Context, botID int64) (*BotContext, error)
+	ListHistorySince(ctx context.Context, botID, afterID int64) ([]ChatHistory, error)
+	SaveSummary(ctx context.Context, botID int64, summary string, firstKeptID int64, tokensBefore int) error
+}
+
 type historyStore struct {
-	repo  *BotRepository
+	repo  contextStore
 	botID int64
 }
 
@@ -27,7 +33,7 @@ func (s historyStore) Load(ctx context.Context) (string, []agent.Item, error) {
 
 	items := make([]agent.Item, 0, len(rows))
 	for _, row := range rows {
-		_, prompt, err := rowToPrompt(row)
+		prompt, err := rowToPrompt(row)
 		if err != nil {
 			return "", nil, err
 		}

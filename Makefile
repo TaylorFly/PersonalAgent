@@ -5,4 +5,4 @@ clean:
 	rm -rf bin
 
 test:
-	go test ./internal/agent/ -run TestDocker -v -count=1
+	go test ./...

@@ -22,8 +22,7 @@ const (
 	EventAnswer     EventType = "answer"      // 最终回答
 	EventError      EventType = "error"
 
-	EventUser   EventType = "user"   // 用户
-	EventMemory EventType = "memory" // 记忆更新完成的一个信号
+	EventUser EventType = "user" // 用户
 )
 
 type ChatEvent struct {
@@ -98,7 +97,9 @@ func eventsChannel(botID int64) string {
 }
 
 // Subscribe 订阅一个 bot 的事件。断线重连不补发：前端会重新拉一次 /history。
+// 每台机器只管自己连接着的SSE
 func (bus *EventBus) Subscribe(botID int64) (chan ChatEventVO, func()) {
+	// 为botId插入一个 ChatEventVO 的 channel
 	ch := make(chan ChatEventVO, 64)
 
 	bus.mu.Lock()
