@@ -1,0 +1,278 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"gin-learn/internal/agent/queue"
+)
+
+type fakeWorkerStore struct {
+	claimFn   func(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error)
+	renewFn   func(ctx context.Context, jobID int64, nodeID string, epoch int64, leaseUntil time.Time) (bool, error)
+	finishFn  func(ctx context.Context, jobID int64, nodeID string, epoch int64, status string) (bool, error)
+	listActFn func(ctx context.Context, now, stalePendingBefore time.Time, limit int) ([]int64, error)
+}
+
+func (f *fakeWorkerStore) GetBot(context.Context, int64) (*Bot, error)    { return &Bot{}, nil }
+func (f *fakeWorkerStore) CreateTask(context.Context, *BotTask) error     { return nil }
+func (f *fakeWorkerStore) GetContext(context.Context, int64) (*BotContext, error) {
+	return &BotContext{}, nil
+}
+func (f *fakeWorkerStore) SaveSummary(context.Context, int64, string, int64, int) error { return nil }
+func (f *fakeWorkerStore) ListHistorySince(context.Context, int64, int64) ([]ChatHistory, error) {
+	return nil, nil
+}
+func (f *fakeWorkerStore) AppendHistory(context.Context, *ChatHistory) error { return nil }
+func (f *fakeWorkerStore) ListHistory(context.Context, int64, int) ([]ChatHistory, error) {
+	return nil, nil
+}
+func (f *fakeWorkerStore) ClaimNextJob(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error) {
+	if f.claimFn != nil {
+		return f.claimFn(ctx, botID, nodeID, leaseTTL, maxAttempts)
+	}
+	return nil, nil
+}
+func (f *fakeWorkerStore) RenewJobLease(ctx context.Context, jobID int64, nodeID string, epoch int64, leaseUntil time.Time) (bool, error) {
+	if f.renewFn != nil {
+		return f.renewFn(ctx, jobID, nodeID, epoch, leaseUntil)
+	}
+	return true, nil
+}
+func (f *fakeWorkerStore) FinishJob(ctx context.Context, jobID int64, nodeID string, epoch int64, status string) (bool, error) {
+	if f.finishFn != nil {
+		return f.finishFn(ctx, jobID, nodeID, epoch, status)
+	}
+	return true, nil
+}
+func (f *fakeWorkerStore) ListActionableBotIDs(ctx context.Context, now, stalePendingBefore time.Time, limit int) ([]int64, error) {
+	if f.listActFn != nil {
+		return f.listActFn(ctx, now, stalePendingBefore, limit)
+	}
+	return nil, nil
+}
+
+type fakeCoord struct {
+	nodeID  string
+	resolve func(ctx context.Context, botID int64) (string, error)
+}
+
+func (c *fakeCoord) NodeID() string { return c.nodeID }
+func (c *fakeCoord) ResolveNode(ctx context.Context, botID int64) (string, error) {
+	return c.resolve(ctx, botID)
+}
+func (c *fakeCoord) ReleaseBot(context.Context, int64) error { return nil }
+
+type fakeWorkerQueue struct {
+	mu    sync.Mutex
+	woken []int64
+	err   error
+}
+
+func (q *fakeWorkerQueue) Wake(_ context.Context, botID int64) error {
+	q.mu.Lock()
+	q.woken = append(q.woken, botID)
+	q.mu.Unlock()
+	return q.err
+}
+func (q *fakeWorkerQueue) Run(context.Context, int, time.Duration, func(context.Context, int64) bool, func(int64)) error {
+	return nil
+}
+
+func TestDrainNextJobSkipsWhenOwnedByOtherNode(t *testing.T) {
+	claimed := false
+	w := &Worker{
+		repo: &fakeWorkerStore{
+			claimFn: func(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error) {
+				claimed = true
+				return nil, nil
+			},
+		},
+		coord: &fakeCoord{
+			nodeID: "node-1",
+			resolve: func(ctx context.Context, botID int64) (string, error) {
+				return "node-2", nil
+			},
+		},
+	}
+
+	if got := w.DrainNextJob(context.Background(), 10); got {
+		t.Fatal("非本节点归属的 bot 应返回 false")
+	}
+	if claimed {
+		t.Fatal("归属变更后不应尝试抢占数据库任务")
+	}
+}
+
+func TestDrainNextJobClaimsExecutesAndFinishesWithEpoch(t *testing.T) {
+	var (
+		finishedID     int64
+		finishedNode   string
+		finishedEpoch  int64
+		finishedStatus string
+	)
+	w := &Worker{
+		repo: &fakeWorkerStore{
+			claimFn: func(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error) {
+				return &BotJob{ID: 88, BotID: botID, OwnerNode: nodeID, Epoch: 2, Status: JobStatusRunning}, nil
+			},
+			finishFn: func(ctx context.Context, jobID int64, nodeID string, epoch int64, status string) (bool, error) {
+				finishedID = jobID
+				finishedNode = nodeID
+				finishedEpoch = epoch
+				finishedStatus = status
+				return true, nil
+			},
+		},
+		coord: &fakeCoord{
+			nodeID: "node-1",
+			resolve: func(ctx context.Context, botID int64) (string, error) {
+				return "node-1", nil
+			},
+		},
+		leaseTTL:           200 * time.Millisecond,
+		leaseRenewInterval: 50 * time.Millisecond,
+		leaseSafetyMargin:  20 * time.Millisecond,
+		runJobFn: func(ctx context.Context, job *BotJob) error {
+			return nil
+		},
+	}
+
+	if got := w.DrainNextJob(context.Background(), 10); !got {
+		t.Fatal("成功抢占并执行任务后应返回 true")
+	}
+	if finishedID != 88 || finishedNode != "node-1" || finishedEpoch != 2 || finishedStatus != JobStatusDone {
+		t.Fatalf("FinishJob 参数不符: id=%d node=%q epoch=%d status=%q", finishedID, finishedNode, finishedEpoch, finishedStatus)
+	}
+}
+
+func TestExecuteJobCancelsAndSkipsFinishOnLeaseLoss(t *testing.T) {
+	var finishCalled atomic.Bool
+	var runCanceled atomic.Bool
+
+	w := &Worker{
+		repo: &fakeWorkerStore{
+			renewFn: func(ctx context.Context, jobID int64, nodeID string, epoch int64, leaseUntil time.Time) (bool, error) {
+				// 模拟租约被其他节点接管（epoch 已变更）
+				return false, nil
+			},
+			finishFn: func(ctx context.Context, jobID int64, nodeID string, epoch int64, status string) (bool, error) {
+				finishCalled.Store(true)
+				return true, nil
+			},
+		},
+		coord: &fakeCoord{
+			nodeID: "node-1",
+			resolve: func(ctx context.Context, botID int64) (string, error) {
+				return "node-1", nil
+			},
+		},
+		leaseTTL:           100 * time.Millisecond,
+		leaseRenewInterval: 10 * time.Millisecond,
+		leaseSafetyMargin:  20 * time.Millisecond,
+		runJobFn: func(ctx context.Context, job *BotJob) error {
+			select {
+			case <-ctx.Done():
+				runCanceled.Store(true)
+				return ctx.Err()
+			case <-time.After(time.Second):
+				return nil
+			}
+		},
+	}
+
+	w.executeJob(context.Background(), &BotJob{ID: 99, BotID: 10, Epoch: 1, Status: JobStatusRunning})
+
+	if !runCanceled.Load() {
+		t.Fatal("租约丢失后应主动取消正在执行的任务")
+	}
+	if finishCalled.Load() {
+		t.Fatal("租约丢失后不应回写终态，避免覆盖新节点状态")
+	}
+}
+
+func TestExecuteJobMarksCanceledOnUserStop(t *testing.T) {
+	var gotStatus string
+	parentCtx, cancel := context.WithCancel(context.Background())
+
+	w := &Worker{
+		repo: &fakeWorkerStore{
+			finishFn: func(ctx context.Context, jobID int64, nodeID string, epoch int64, status string) (bool, error) {
+				gotStatus = status
+				return true, nil
+			},
+		},
+		coord: &fakeCoord{nodeID: "node-1"},
+		runJobFn: func(ctx context.Context, job *BotJob) error {
+			cancel()
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+
+	w.executeJob(parentCtx, &BotJob{ID: 100, BotID: 10, Epoch: 1, Status: JobStatusRunning})
+	if gotStatus != JobStatusCanceled {
+		t.Fatalf("用户取消应写入 canceled 状态，实际 %q", gotStatus)
+	}
+}
+
+func TestFallbackScannerWakesActionableBots(t *testing.T) {
+	mq := &fakeWorkerQueue{}
+	w := &Worker{
+		repo: &fakeWorkerStore{
+			listActFn: func(ctx context.Context, now, stalePendingBefore time.Time, limit int) ([]int64, error) {
+				return []int64{10, 20}, nil
+			},
+		},
+		queue: mq,
+		coord: &fakeCoord{nodeID: "node-1"},
+	}
+
+	w.scanActionableJobs(context.Background())
+
+	if len(mq.woken) != 2 || mq.woken[0] != 10 || mq.woken[1] != 20 {
+		t.Fatalf("期望兜底唤醒 [10 20]，实际 %v", mq.woken)
+	}
+}
+
+type fakeServiceStore struct {
+	createErr error
+	created   int
+}
+
+func (f *fakeServiceStore) CreateBot(context.Context, *Bot) error            { return nil }
+func (f *fakeServiceStore) ListBots(context.Context, int64) ([]*Bot, error)  { return nil, nil }
+func (f *fakeServiceStore) RemoveBot(context.Context, int64, int64) error    { return nil }
+func (f *fakeServiceStore) ListHistory(context.Context, int64, int) ([]ChatHistory, error) {
+	return nil, nil
+}
+func (f *fakeServiceStore) CreateUserMessageAndJob(_ context.Context, _ *ChatHistory, _ *BotJob, _ int) error {
+	if f.createErr != nil {
+		return f.createErr
+	}
+	f.created++
+	return nil
+}
+
+func TestSendMessagePersistsEvenIfWakeFailsAndPropagatesBusy(t *testing.T) {
+	store := &fakeServiceStore{}
+	waker := &fakeWorkerQueue{err: errors.New("redis pubsub down")}
+	sv := NewBotService(store, waker, nil)
+
+	if err := sv.SendMessage(context.Background(), 1, 7, "hello"); err != nil {
+		t.Fatalf("任务落库后即使唤醒失败也不应报错，实际: %v", err)
+	}
+	if store.created != 1 {
+		t.Fatalf("期望落库 1 条任务，实际 %d", store.created)
+	}
+
+	storeBusy := &fakeServiceStore{createErr: queue.ErrBusy}
+	svBusy := NewBotService(storeBusy, &fakeWorkerQueue{}, nil)
+	if err := svBusy.SendMessage(context.Background(), 1, 7, "hello"); !errors.Is(err, queue.ErrBusy) {
+		t.Fatalf("待执行任务满时应返回 queue.ErrBusy，实际: %v", err)
+	}
+}

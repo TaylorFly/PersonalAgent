@@ -55,9 +55,34 @@ const (
 	RoleTool      = "tool"
 )
 
+// BotJob 持久化一条待执行或执行中的 bot 任务。
+// 节点宕机或 MQ 唤醒信号丢失后，新节点仍可按 id 顺序从数据库接管并继续执行。
+type BotJob struct {
+	ID         int64      `gorm:"primaryKey" json:"id"`
+	BotID      int64      `json:"bot_id"`
+	UserID     int64      `json:"user_id"`
+	Source     string     `gorm:"size:16;default:user" json:"source"`
+	Content    string     `gorm:"type:mediumtext" json:"content"`
+	Status     string     `gorm:"size:16;default:pending" json:"status"`
+	OwnerNode  string     `gorm:"size:128;default:''" json:"owner_node"`
+	Epoch      int64      `gorm:"default:0" json:"epoch"`
+	LeaseUntil *time.Time `json:"lease_until"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+}
+
+const (
+	JobStatusPending  = "pending"
+	JobStatusRunning  = "running"
+	JobStatusDone     = "done"
+	JobStatusFailed   = "failed"
+	JobStatusCanceled = "canceled"
+)
+
 func (ChatHistory) TableName() string { return "chat_history" }
 func (BotContext) TableName() string  { return "bot_context" }
 func (BotTask) TableName() string     { return "bot_tasks" }
+func (BotJob) TableName() string      { return "bot_jobs" }
 func (Bot) TableName() string         { return "bots" }
 
 // BotContext 是每个 bot 的上下文状态：一份摘要 + 水位线。

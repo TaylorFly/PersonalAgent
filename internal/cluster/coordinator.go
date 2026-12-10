@@ -18,6 +18,7 @@ const (
 	aliveKeyPrefix    = "worker:alive:" // redis中记录那些节点还活着
 	botRouteKeyPrefix = "bot:node:"     // 记录bot归哪个服务器管
 	cancelChannel     = "bot:cancel"
+	wakeChannelPrefix = "bot:wake:" // 每个节点专属的唤醒频道
 
 	heartbeatInterval = 5 * time.Second
 	heartbeatTTL      = 15 * time.Second
@@ -43,6 +44,10 @@ func aliveKey(nodeID string) string {
 
 func botRouteKey(botID int64) string {
 	return botRouteKeyPrefix + strconv.FormatInt(botID, 10)
+}
+
+func wakeChannel(nodeID string) string {
+	return wakeChannelPrefix + nodeID
 }
 
 // StartHeartbeat 立即注册当前节点存活键，并在后台周期续约直到 ctx 取消。
@@ -169,25 +174,59 @@ func (c *Coordinator) ResolveNode(ctx context.Context, botID int64) (string, err
 	return winner, nil
 }
 
-// ReleaseBot 在会话休眠并上传 OSS 后，释放本节点持有的 bot 路由映射。
-// 仅当当前映射仍指向本节点时才删除，避免误删其他节点的新归属。
+var casReleaseRouteScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+// ReleaseBot 在会话休眠并上传 OSS 后，原子释放本节点持有的 bot 路由映射。
+// 仅当当前映射仍指向本节点时才删除，避免假死节点恢复后误删其他节点的新归属。
 func (c *Coordinator) ReleaseBot(ctx context.Context, botID int64) error {
 	routeKey := botRouteKey(botID)
-	current, err := c.rdb.Get(ctx, routeKey).Result()
-	if errors.Is(err, redis.Nil) {
-		return nil
-	}
+	deleted, err := casReleaseRouteScript.Run(ctx, c.rdb, []string{routeKey}, c.nodeID).Int64()
 	if err != nil {
-		return fmt.Errorf("读取 bot 路由失败: %w", err)
+		return fmt.Errorf("释放 bot 路由失败: %w", err)
 	}
-	if current != c.nodeID {
-		return nil
+	if deleted > 0 {
+		slog.Info("已释放 bot 路由映射", "botID", botID, "nodeID", c.nodeID)
 	}
-	if err := c.rdb.Del(ctx, routeKey).Err(); err != nil {
-		return fmt.Errorf("删除 bot 路由失败: %w", err)
-	}
-	slog.Info("已释放 bot 路由映射", "botID", botID, "nodeID", c.nodeID)
 	return nil
+}
+
+// PublishWake 向目标节点的专属唤醒频道发布 botID，通知其立刻拉取数据库中的待执行任务。
+func (c *Coordinator) PublishWake(ctx context.Context, nodeID string, botID int64) error {
+	return c.rdb.Publish(ctx, wakeChannel(nodeID), strconv.FormatInt(botID, 10)).Err()
+}
+
+// SubscribeWake 订阅本节点的专属唤醒频道并回调 onWake。回调函数在 Dispatcher 中
+// 回调的逻辑实际上就是在lane中放一个struct{}
+func (c *Coordinator) SubscribeWake(ctx context.Context, onWake func(botID int64)) {
+	chName := wakeChannel(c.nodeID)
+	pubsub := c.rdb.Subscribe(ctx, chName)
+	slog.Info("已订阅节点唤醒频道", "channel", chName, "nodeID", c.nodeID)
+
+	go func() {
+		defer pubsub.Close()
+		ch := pubsub.Channel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+				botID, err := strconv.ParseInt(strings.TrimSpace(msg.Payload), 10, 64)
+				if err != nil || botID <= 0 {
+					slog.Warn("收到非法节点唤醒消息", "channel", chName, "payload", msg.Payload, "err", err)
+					continue
+				}
+				onWake(botID)
+			}
+		}
+	}()
 }
 
 // PublishCancel 向集群广播停止指令，使实际运行该 bot 的节点中断当前任务。

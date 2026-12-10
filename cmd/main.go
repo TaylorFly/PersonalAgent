@@ -101,33 +101,24 @@ func run() error {
 
 	botRepo := bot.NewBotRepository(db)
 
-	jobQueue, err := queue.NewRabbitMQ(cfg.RabbitMQURL, coord)
-	if err != nil {
-		return err
-	}
-	slog.Info("RabbitMQ 初始化完成", "nodeID", cfg.NodeID)
-	defer func() {
-		if err := jobQueue.Close(); err != nil {
-			slog.Warn("关闭 RabbitMQ 连接失败", "err", err)
-		}
-	}()
+	dispatcher := queue.NewDispatcher(coord)
 
-	botService := bot.NewBotService(botRepo, jobQueue, coord)
+	botService := bot.NewBotService(botRepo, dispatcher, coord)
 	botHandler := bot.NewBotHandler(botService, bus)
-	botWorker := bot.NewWorker(botRepo, ag, bus, jobQueue, sandboxMgr, coord, cfg.Worker.Concurrency, cfg.Worker.IdleTimeout)
+	botWorker := bot.NewWorker(botRepo, ag, bus, dispatcher, sandboxMgr, coord, cfg.Worker.Concurrency, cfg.Worker.IdleTimeout)
 
 	go func() {
 		if err := botWorker.Run(rootCtx); err != nil {
-			slog.Error("RabbitMQ 消费者退出", "err", err)
+			slog.Error("任务调度器退出", "err", err)
 		}
 	}()
-	coord.SubscribeCancel(rootCtx, jobQueue.Cancel)
+	coord.SubscribeCancel(rootCtx, dispatcher.Cancel)
 
-	// 节点专属队列声明并启动消费后，再向 Redis 注册存活心跳，避免其他节点过早路由消息进来
+	// 唤醒调度器启动订阅后，再向 Redis 注册存活心跳，避免其他节点过早路由唤醒进来
 	coord.StartHeartbeat(rootCtx)
 
-	// 定时任务：每 30 秒扫一次 bot_tasks，到点的按路由塞进对应节点的队列
-	scheduler := bot.NewScheduler(botRepo, jobQueue)
+	// 定时任务：每 30 秒扫一次 bot_tasks，到点的持久化进 bot_jobs 并唤醒归属节点
+	scheduler := bot.NewScheduler(botRepo, dispatcher)
 	go scheduler.Run(rootCtx)
 
 	r := router.NewRouter(&router.Deps{

@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"time"
 
+	"gin-learn/internal/agent/queue"
+
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -167,4 +169,181 @@ func (repo *BotRepository) AdvanceTask(ctx context.Context, taskID int64, expect
 		return false, res.Error
 	}
 	return res.RowsAffected == 1, nil
+}
+
+// CreateUserMessageAndJob 在同一事务内写入用户聊天记录与待执行任务。
+// 若该 bot 的待执行任务数已达到 maxPending 上限，返回 queue.ErrBusy。
+func (repo *BotRepository) CreateUserMessageAndJob(ctx context.Context, history *ChatHistory, job *BotJob, maxPending int) error {
+	return repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if maxPending > 0 {
+			var pending int64
+			if err := tx.Model(&BotJob{}).
+				Where("bot_id = ? AND status = ?", job.BotID, JobStatusPending).
+				Count(&pending).Error; err != nil {
+				return err
+			}
+			if pending >= int64(maxPending) {
+				return queue.ErrBusy
+			}
+		}
+		if err := tx.Create(history).Error; err != nil {
+			return err
+		}
+		if job.Status == "" {
+			job.Status = JobStatusPending
+		}
+		return tx.Create(job).Error
+	})
+}
+
+// CreateJob 持久化一条待执行任务（如定时提醒触发）。
+func (repo *BotRepository) CreateJob(ctx context.Context, job *BotJob, maxPending int) error {
+	return repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if maxPending > 0 {
+			var pending int64
+			if err := tx.Model(&BotJob{}).
+				Where("bot_id = ? AND status = ?", job.BotID, JobStatusPending).
+				Count(&pending).Error; err != nil {
+				return err
+			}
+			if pending >= int64(maxPending) {
+				return queue.ErrBusy
+			}
+		}
+		if job.Status == "" {
+			job.Status = JobStatusPending
+		}
+		return tx.Create(job).Error
+	})
+}
+
+// ClaimNextJob 在单 bot 行级互斥锁保护下抢占下一条可执行任务：
+//   - 若该 bot 已有未过期的 running 任务，返回 nil（保证跨节点同 bot 严格串行）；
+//   - 若存在租约已过期的 running 任务（原节点宕机或假死），若未超过 maxAttempts 则递增 epoch 接管，否则标为 failed；
+//   - 否则按 id 正序取出最早一条 pending 任务并置为 running。
+func (repo *BotRepository) ClaimNextJob(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error) {
+	var claimed *BotJob
+	now := time.Now()
+	leaseUntil := now.Add(leaseTTL)
+
+	err := repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 锁住 bots 对应行，保证多节点并发抢占同一 bot 的任务时严格串行
+		var b Bot
+		// SELECT id FROM bots WHERE id = % LIMIT 1 FOR UPDATE;
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id").
+			Where("id = ?", botID).
+			First(&b).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		// 1. 先检查是否有遗留或正在跑的 running 任务
+		var running BotJob
+		err = tx.Where("bot_id = ? AND status = ?", botID, JobStatusRunning).
+			Order("id asc").
+			First(&running).Error
+		switch {
+		case err == nil:
+			if running.LeaseUntil != nil && running.LeaseUntil.After(now) {
+				// 已有节点持有有效租约正在执行，不并发启动第二条
+				return nil
+			}
+			// 租约已过期：超限则标失败并继续看下一条，否则递增 epoch 接管
+			if maxAttempts > 0 && running.Epoch >= int64(maxAttempts) {
+				if err := tx.Model(&BotJob{}).
+					Where("id = ? AND status = ? AND epoch = ?", running.ID, JobStatusRunning, running.Epoch).
+					Updates(map[string]any{"status": JobStatusFailed, "lease_until": nil}).Error; err != nil {
+					return err
+				}
+				slog.Error("过期任务达到最大尝试次数，标记失败", "jobID", running.ID, "botID", botID, "epoch", running.Epoch)
+			} else {
+				nextEpoch := running.Epoch + 1
+				if err := tx.Model(&BotJob{}).
+					Where("id = ? AND status = ? AND epoch = ?", running.ID, JobStatusRunning, running.Epoch).
+					Updates(map[string]any{
+						"owner_node":  nodeID,
+						"epoch":       nextEpoch,
+						"lease_until": leaseUntil,
+					}).Error; err != nil {
+					return err
+				}
+				running.OwnerNode = nodeID
+				running.Epoch = nextEpoch
+				running.LeaseUntil = &leaseUntil
+				claimed = &running
+				return nil
+			}
+		case !errors.Is(err, gorm.ErrRecordNotFound):
+			return err
+		}
+
+		// 2. 没有进行中的任务，按 FIFO 取最早一条 pending 任务
+		var pending BotJob
+		err = tx.Where("bot_id = ? AND status = ?", botID, JobStatusPending).
+			Order("id asc").
+			First(&pending).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		nextEpoch := pending.Epoch + 1
+		if err := tx.Model(&BotJob{}).
+			Where("id = ? AND status = ?", pending.ID, JobStatusPending).
+			Updates(map[string]any{
+				"status":      JobStatusRunning,
+				"owner_node":  nodeID,
+				"epoch":       nextEpoch,
+				"lease_until": leaseUntil,
+			}).Error; err != nil {
+			return err
+		}
+		pending.Status = JobStatusRunning
+		pending.OwnerNode = nodeID
+		pending.Epoch = nextEpoch
+		pending.LeaseUntil = &leaseUntil
+		claimed = &pending
+		return nil
+	})
+	return claimed, err
+}
+
+// RenewJobLease 仅在任务仍由本节点且同 epoch 持有时续约（Fencing Token 校验）。
+func (repo *BotRepository) RenewJobLease(ctx context.Context, jobID int64, nodeID string, epoch int64, leaseUntil time.Time) (bool, error) {
+	res := repo.db.WithContext(ctx).Model(&BotJob{}).
+		Where("id = ? AND status = ? AND owner_node = ? AND epoch = ?", jobID, JobStatusRunning, nodeID, epoch).
+		Update("lease_until", leaseUntil)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
+// FinishJob 仅在任务仍由本节点且同 epoch 持有时写入终态，防止假死旧节点覆盖新节点状态。
+func (repo *BotRepository) FinishJob(ctx context.Context, jobID int64, nodeID string, epoch int64, status string) (bool, error) {
+	res := repo.db.WithContext(ctx).Model(&BotJob{}).
+		Where("id = ? AND status = ? AND owner_node = ? AND epoch = ?", jobID, JobStatusRunning, nodeID, epoch).
+		Updates(map[string]any{"status": status, "lease_until": nil})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
+// ListActionableBotIDs 扫描存在超时未续约 running 任务或滞留 pending 任务的 bot_id，供兜底恢复唤醒。
+func (repo *BotRepository) ListActionableBotIDs(ctx context.Context, now, stalePendingBefore time.Time, limit int) ([]int64, error) {
+	var botIDs []int64
+	err := repo.db.WithContext(ctx).Model(&BotJob{}).
+		Distinct("bot_id").
+		Where("(status = ? AND (lease_until IS NULL OR lease_until <= ?)) OR (status = ? AND updated_at <= ?)",
+			JobStatusRunning, now, JobStatusPending, stalePendingBefore).
+		Limit(limit).
+		Pluck("bot_id", &botIDs).Error
+	return botIDs, err
 }

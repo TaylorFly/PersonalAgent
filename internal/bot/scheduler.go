@@ -5,8 +5,6 @@ import (
 	"log/slog"
 	"time"
 
-	"gin-learn/internal/agent/queue"
-
 	"github.com/robfig/cron/v3"
 )
 
@@ -16,19 +14,20 @@ const tickEvery = 30 * time.Second
 type schedulerStore interface {
 	DueTasks(ctx context.Context, now time.Time, limit int) ([]BotTask, error)
 	AdvanceTask(ctx context.Context, taskID int64, expect, next time.Time, enabled bool) (bool, error)
+	CreateJob(ctx context.Context, job *BotJob, maxPending int) error
 }
 
-// Scheduler 每隔半分钟扫一次 bot_tasks，到点的任务推进 next_run_at 后塞进队列。
+// Scheduler 每隔半分钟扫一次 bot_tasks，到点的任务推进 next_run_at 后落库 bot_jobs 并唤醒节点。
 //
 // 为什么不用 cron 库自带的 in-memory scheduler：那玩意重启就丢，而且以后多副本会重复跑。
 // next_run_at 落库 + CAS 推进，两种情况都安全。
 type Scheduler struct {
-	repo   schedulerStore
-	pusher jobPusher
+	repo  schedulerStore
+	waker botWaker
 }
 
-func NewScheduler(repo schedulerStore, pusher jobPusher) *Scheduler {
-	return &Scheduler{repo: repo, pusher: pusher}
+func NewScheduler(repo schedulerStore, waker botWaker) *Scheduler {
+	return &Scheduler{repo: repo, waker: waker}
 }
 
 func (s *Scheduler) Run(ctx context.Context) {
@@ -85,12 +84,16 @@ func (s *Scheduler) Tick(ctx context.Context) {
 			continue
 		}
 
-		job := queue.Job{BotID: task.BotID, UserID: task.UserID, Source: SourceCron, Content: task.Prompt}
-		if err := s.pusher.Push(ctx, job); err != nil {
-			// 队列满就算了，这一次跳过，等下一个周期
-			slog.Error("定时任务入队失败，本次跳过", "taskID", task.ID, "botID", task.BotID, "err", err)
+		job := BotJob{BotID: task.BotID, UserID: task.UserID, Source: SourceCron, Content: task.Prompt, Status: JobStatusPending}
+		if err := s.repo.CreateJob(ctx, &job, maxPendingJobsPerBot); err != nil {
+			// 待执行队列满或写库失败，本次跳过等下一个周期
+			slog.Error("定时任务持久化失败，本次跳过", "taskID", task.ID, "botID", task.BotID, "err", err)
+			continue
+		}
+		if err := s.waker.Wake(ctx, task.BotID); err != nil {
+			slog.Warn("定时任务唤醒节点失败，等待兜底扫库恢复", "taskID", task.ID, "jobID", job.ID, "botID", task.BotID, "err", err)
 		} else {
-			slog.Info("定时任务已入队", "taskID", task.ID, "botID", task.BotID, "userID", task.UserID, "nextRunAt", next, "enabled", enabled)
+			slog.Info("定时任务已落库并唤醒节点", "taskID", task.ID, "jobID", job.ID, "botID", task.BotID, "userID", task.UserID, "nextRunAt", next, "enabled", enabled)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 
 	"gin-learn/internal/agent"
@@ -9,34 +10,35 @@ import (
 	"gin-learn/internal/agent/queue"
 )
 
+const maxPendingJobsPerBot = 8
+
 type botStore interface {
 	CreateBot(ctx context.Context, bot *Bot) error
 	ListBots(ctx context.Context, userID int64) ([]*Bot, error)
 	RemoveBot(ctx context.Context, botID, userID int64) error
-	AppendHistory(ctx context.Context, chatHistory *ChatHistory) error
-	DeleteHistory(ctx context.Context, id int64) error
+	CreateUserMessageAndJob(ctx context.Context, history *ChatHistory, job *BotJob, maxPending int) error
 	ListHistory(ctx context.Context, botID int64, limit int) ([]ChatHistory, error)
 }
 
-type jobPusher interface {
-	Push(ctx context.Context, job queue.Job) error
+type botWaker interface {
+	Wake(ctx context.Context, botID int64) error
 }
 
 type cancelPublisher interface {
 	PublishCancel(ctx context.Context, botID int64) error
 }
 
-// BotService 负责在线请求路径：Bot CRUD、聊天历史查询、消息入队与停止广播。
+// BotService 负责在线请求路径：Bot CRUD、聊天历史查询、消息落库唤醒与停止广播。
 type BotService struct {
 	repo     botStore
-	queue    jobPusher
+	waker    botWaker
 	canceler cancelPublisher
 }
 
-func NewBotService(repo botStore, pusher jobPusher, canceler cancelPublisher) *BotService {
+func NewBotService(repo botStore, waker botWaker, canceler cancelPublisher) *BotService {
 	return &BotService{
 		repo:     repo,
-		queue:    pusher,
+		waker:    waker,
 		canceler: canceler,
 	}
 }
@@ -68,24 +70,25 @@ func (sv *BotService) RemoveBot(ctx context.Context, userID, botID int64) error 
 	return err
 }
 
-// SendMessage 保存用户消息并投递到任务队列；入队失败时回滚刚写入的历史。
+// SendMessage 在同一事务内保存用户消息与待执行任务，随后异步唤醒归属节点。
+// 即使唤醒信号发送失败，任务也已持久化在数据库，兜底扫库会自动恢复执行。
 func (sv *BotService) SendMessage(ctx context.Context, userID, botID int64, prompt string) error {
 	slog.Info("收到用户消息", "content", prompt, "botID", botID, "userID", userID)
 	row := ChatHistory{BotID: botID, Role: RoleUser, Source: SourceUser, Content: prompt}
-	if err := sv.repo.AppendHistory(ctx, &row); err != nil {
-		slog.Error("保存用户消息失败", "botID", botID, "userID", userID, "err", err)
+	job := BotJob{BotID: botID, UserID: userID, Source: SourceUser, Content: prompt, Status: JobStatusPending}
+	if err := sv.repo.CreateUserMessageAndJob(ctx, &row, &job, maxPendingJobsPerBot); err != nil {
+		if errors.Is(err, queue.ErrBusy) {
+			return err
+		}
+		slog.Error("保存用户消息与任务失败", "botID", botID, "userID", userID, "err", err)
 		return ErrAppendChatHistory
 	}
 
-	job := queue.Job{BotID: botID, UserID: userID, Source: SourceUser, Content: prompt}
-	if err := sv.queue.Push(ctx, job); err != nil {
-		slog.Error("用户消息入队失败", "botID", botID, "userID", userID, "historyID", row.ID, "err", err)
-		if rollbackErr := sv.repo.DeleteHistory(ctx, row.ID); rollbackErr != nil {
-			slog.Error("回滚用户消息失败", "botID", botID, "historyID", row.ID, "err", rollbackErr)
-		}
-		return err
+	if err := sv.waker.Wake(ctx, botID); err != nil {
+		slog.Warn("发送 bot 唤醒信号失败，等待兜底扫库恢复", "botID", botID, "userID", userID, "jobID", job.ID, "err", err)
+		return nil
 	}
-	slog.Info("用户消息已入队", "botID", botID, "userID", userID, "historyID", row.ID)
+	slog.Info("用户任务已落库并唤醒节点", "botID", botID, "userID", userID, "historyID", row.ID, "jobID", job.ID)
 	return nil
 }
 

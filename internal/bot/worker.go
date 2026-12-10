@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"gin-learn/internal/agent"
@@ -17,70 +19,288 @@ import (
 	"gin-learn/internal/agent/tools"
 )
 
+const (
+	defaultJobLeaseTTL           = 30 * time.Second
+	defaultJobLeaseRenewInterval = 10 * time.Second
+	defaultJobLeaseSafetyMargin  = 5 * time.Second
+	defaultMaxJobAttempts        = 3
+	defaultFallbackScanInterval  = 10 * time.Second
+	defaultStalePendingGrace     = 5 * time.Second
+	fallbackScanBatchSize        = 50
+	routeCheckTimeout            = 5 * time.Second
+)
+
 type workerStore interface {
 	taskStore
 	contextStore
 	AppendHistory(ctx context.Context, chatHistory *ChatHistory) error
 	ListHistory(ctx context.Context, botID int64, limit int) ([]ChatHistory, error)
+	ClaimNextJob(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error)
+	RenewJobLease(ctx context.Context, jobID int64, nodeID string, epoch int64, leaseUntil time.Time) (bool, error)
+	FinishJob(ctx context.Context, jobID int64, nodeID string, epoch int64, status string) (bool, error)
+	ListActionableBotIDs(ctx context.Context, now, stalePendingBefore time.Time, limit int) ([]int64, error)
 }
 
-type botReleaser interface {
+type botCoordinator interface {
+	NodeID() string
+	ResolveNode(ctx context.Context, botID int64) (string, error)
 	ReleaseBot(ctx context.Context, botID int64) error
 }
 
-// Worker 负责后台任务消费、沙箱获取与休眠、Agent 执行、事件推送与历史落库。
+type workerQueue interface {
+	Wake(ctx context.Context, botID int64) error
+	Run(ctx context.Context, concurrency int, idleTimeout time.Duration, drain func(context.Context, int64) bool, onIdle func(botID int64)) error
+}
+
+// Worker 负责唤醒消费、数据库任务抢占与租约续约、兜底扫库恢复、沙箱获取与休眠以及 Agent 执行。
 type Worker struct {
 	repo        workerStore
 	agent       *agent.Agent
 	bus         *core.EventBus
-	queue       *queue.RabbitMQ
+	queue       workerQueue
 	sandboxes   *sandbox.Manager
-	releaser    botReleaser
+	coord       botCoordinator
 	concurrency int
 	idleTimeout time.Duration
+
+	leaseTTL           time.Duration
+	leaseRenewInterval time.Duration
+	leaseSafetyMargin  time.Duration
+	maxJobAttempts     int
+	scanInterval       time.Duration
+	stalePendingGrace  time.Duration
+	runJobFn           func(ctx context.Context, job *BotJob) error
 }
 
 func NewWorker(
 	repo workerStore,
 	ag *agent.Agent,
 	bus *core.EventBus,
-	mq *queue.RabbitMQ,
+	dispatcher *queue.Dispatcher,
 	sandboxes *sandbox.Manager,
-	releaser botReleaser,
+	coord botCoordinator,
 	concurrency int,
 	idleTimeout time.Duration,
 ) *Worker {
-	return &Worker{
-		repo:        repo,
-		agent:       ag,
-		bus:         bus,
-		queue:       mq,
-		sandboxes:   sandboxes,
-		releaser:    releaser,
-		concurrency: concurrency,
-		idleTimeout: idleTimeout,
+	w := &Worker{
+		repo:               repo,
+		agent:              ag,
+		bus:                bus,
+		queue:              dispatcher,
+		sandboxes:          sandboxes,
+		coord:              coord,
+		concurrency:        concurrency,
+		idleTimeout:        idleTimeout,
+		leaseTTL:           defaultJobLeaseTTL,
+		leaseRenewInterval: defaultJobLeaseRenewInterval,
+		leaseSafetyMargin:  defaultJobLeaseSafetyMargin,
+		maxJobAttempts:     defaultMaxJobAttempts,
+		scanInterval:       defaultFallbackScanInterval,
+		stalePendingGrace:  defaultStalePendingGrace,
+	}
+	w.runJobFn = w.runJobBody
+	return w
+}
+
+// Run 启动节点唤醒调度器与数据库兜底扫库协程；单个 bot 空闲超时后回调 HibernateBot 归档休眠。
+func (w *Worker) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		w.runFallbackScanner(runCtx) // 定时扫库补唤醒遗漏的任务
+	})
+
+	// 初始化queue并订阅唤醒频道
+	// 两个回调
+	// + 收到BotID的唤醒任务的时候，循环调用DrainNextJob消费任务
+	// + 某个botID的lane长时间没有任务，调用HibernateBot休眠
+	err := w.queue.Run(runCtx, w.concurrency, w.idleTimeout, w.DrainNextJob, w.HibernateBot)
+	cancel()
+	wg.Wait()
+	return err
+}
+
+// DrainNextJob 为指定 bot 校验节点归属后，从数据库原子抢占一条任务并执行。
+// 返回 true 表示本次确实抢占并处理了一条任务，调用方应继续循环检查该 bot 是否还有下一条待办。
+func (w *Worker) DrainNextJob(ctx context.Context, botID int64) bool {
+	checkCtx, checkCancel := context.WithTimeout(ctx, routeCheckTimeout)
+	owner, err := w.coord.ResolveNode(checkCtx, botID)
+	checkCancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("校验 bot 归属节点失败，跳过本次抢占", "botID", botID, "nodeID", w.coord.NodeID(), "err", err)
+		}
+		return false
+	}
+	if owner != w.coord.NodeID() {
+		slog.Debug("bot 当前归属其他节点，跳过本机抢占", "botID", botID, "currentNode", w.coord.NodeID(), "ownerNode", owner)
+		return false
+	}
+
+	claimCtx, claimCancel := context.WithTimeout(ctx, routeCheckTimeout)
+	job, err := w.repo.ClaimNextJob(claimCtx, botID, w.coord.NodeID(), w.jobLeaseTTL(), w.jobMaxAttempts())
+	claimCancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("抢占数据库 bot 任务失败", "botID", botID, "nodeID", w.coord.NodeID(), "err", err)
+		}
+		return false
+	}
+	if job == nil {
+		return false
+	}
+
+	w.executeJob(ctx, job)
+	return true
+}
+
+// executeJob 在后台租约续约与本地自杀保护下执行单条任务，结束后携带 epoch 条件更新终态。
+func (w *Worker) executeJob(parentCtx context.Context, job *BotJob) {
+	// 单条任务十分钟上限
+	runCtx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
+	defer cancel()
+
+	var leaseLost atomic.Bool
+	leaseCtx, stopLease := context.WithCancel(context.Background())
+	var leaseWG sync.WaitGroup
+	leaseWG.Go(func() {
+		// 在后台续租
+		w.keepJobLease(leaseCtx, job, func() {
+			leaseLost.Store(true)
+			cancel()
+		})
+	})
+
+	runFn := w.runJobFn
+	if runFn == nil {
+		runFn = w.runJobBody
+	}
+	runErr := runFn(runCtx, job)
+
+	stopLease()
+	leaseWG.Wait()
+
+	if leaseLost.Load() {
+		slog.Warn("任务执行期间租约已失效，跳过终态回写以避免覆盖新节点", "jobID", job.ID, "botID", job.BotID, "epoch", job.Epoch, "nodeID", w.coord.NodeID())
+		return
+	}
+
+	finalStatus := JobStatusDone
+	switch {
+	case errors.Is(parentCtx.Err(), context.Canceled):
+		finalStatus = JobStatusCanceled
+	case runErr != nil:
+		finalStatus = JobStatusFailed
+	}
+
+	finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	updated, err := w.repo.FinishJob(finishCtx, job.ID, w.coord.NodeID(), job.Epoch, finalStatus)
+	finishCancel()
+	if err != nil {
+		slog.Error("更新 bot 任务终态失败", "jobID", job.ID, "botID", job.BotID, "epoch", job.Epoch, "status", finalStatus, "err", err)
+		return
+	}
+	if !updated {
+		slog.Warn("更新 bot 任务终态未命中，任务可能已被其他节点接管", "jobID", job.ID, "botID", job.BotID, "epoch", job.Epoch, "status", finalStatus)
 	}
 }
 
-// Run 启动 RabbitMQ 消费者；单个 bot 空闲超时后回调 HibernateBot 归档休眠。
-func (w *Worker) Run(ctx context.Context) error {
-	return w.queue.Run(ctx, w.concurrency, w.idleTimeout, w.RunJob, w.HibernateBot)
+// keepJobLease 周期刷新 bot_jobs.lease_until；若租约被其他节点接管或本地接近过期则主动触发 onLost 中止执行。
+func (w *Worker) keepJobLease(ctx context.Context, job *BotJob, onLost func()) {
+	ttl := w.jobLeaseTTL()
+	interval := w.jobLeaseRenewInterval()
+	margin := w.jobLeaseSafetyMargin()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	lastOK := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			renewCtx, cancel := context.WithTimeout(ctx, routeCheckTimeout)
+			ok, err := w.repo.RenewJobLease(renewCtx, job.ID, w.coord.NodeID(), job.Epoch, time.Now().Add(ttl))
+			cancel()
+
+			if err == nil && ok {
+				lastOK = time.Now()
+				continue
+			}
+			if err == nil && !ok {
+				slog.Warn("任务租约已被其他节点接管，主动中止本地执行", "jobID", job.ID, "botID", job.BotID, "epoch", job.Epoch, "nodeID", w.coord.NodeID())
+				onLost()
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			slog.Warn("任务租约续约失败", "jobID", job.ID, "botID", job.BotID, "epoch", job.Epoch, "err", err)
+			if time.Since(lastOK) >= ttl-margin {
+				slog.Error("任务租约持续续约失败且临近过期，主动中止本地执行", "jobID", job.ID, "botID", job.BotID, "epoch", job.Epoch, "nodeID", w.coord.NodeID())
+				onLost()
+				return
+			}
+		}
+	}
 }
 
-// RunJob 执行一条 bot 任务（用户消息或定时提醒）。
-func (w *Worker) RunJob(ctx context.Context, job queue.Job) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
+// runFallbackScanner 周期扫描数据库中滞留的 pending 任务与租约过期的 running 任务，重新路由唤醒存活节点。
+func (w *Worker) runFallbackScanner(ctx context.Context) {
+	interval := w.fallbackScanInterval()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	slog.Info("数据库任务兜底扫描器启动", "interval", interval, "nodeID", w.coord.NodeID())
+
+	// 启动后先扫一次，尽快接管宕机节点遗留任务
+	w.scanActionableJobs(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			slog.Info("数据库任务兜底扫描器停止", "nodeID", w.coord.NodeID())
+			return
+		case <-ticker.C:
+			w.scanActionableJobs(ctx)
+		}
+	}
+}
+
+func (w *Worker) scanActionableJobs(ctx context.Context) {
+	now := time.Now()
+	scanCtx, cancel := context.WithTimeout(ctx, routeCheckTimeout)
+	botIDs, err := w.repo.ListActionableBotIDs(scanCtx, now, now.Add(-w.jobStalePendingGrace()), fallbackScanBatchSize)
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("兜底扫描待恢复任务失败", "err", err)
+		}
+		return
+	}
+	for _, botID := range botIDs {
+		wakeCtx, wakeCancel := context.WithTimeout(ctx, routeCheckTimeout)
+		if err := w.queue.Wake(wakeCtx, botID); err != nil && ctx.Err() == nil {
+			slog.Warn("兜底唤醒 bot 失败", "botID", botID, "err", err)
+		}
+		wakeCancel()
+	}
+}
+
+// runJobBody 执行一条已抢占的 bot 任务（用户消息或定时提醒）。
+func (w *Worker) runJobBody(ctx context.Context, job *BotJob) error {
 	started := time.Now()
-	logger := slog.With("botID", job.BotID, "userID", job.UserID, "source", job.Source)
+	logger := slog.With("jobID", job.ID, "botID", job.BotID, "userID", job.UserID, "source", job.Source, "epoch", job.Epoch)
 	logger.Info("开始执行 bot 任务")
 
-	// 定时任务实际触发时才写入历史并推送前端。
-	if job.Source == SourceCron {
+	// 定时任务首次执行（epoch=1）时写入历史并推送前端，故障接管重试时不重复写用户消息。
+	if job.Source == SourceCron && job.Epoch == 1 {
 		row := ChatHistory{BotID: job.BotID, Role: RoleUser, Source: job.Source, Content: job.Content}
 		if err := w.repo.AppendHistory(ctx, &row); err != nil {
 			logger.Error("保存定时任务消息失败", "err", err)
-			return
+			return err
 		}
 		w.publish(ctx, core.ChatEvent{Type: core.EventUser, Answer: job.Content, BotID: job.BotID})
 	}
@@ -90,13 +310,13 @@ func (w *Worker) RunJob(ctx context.Context, job queue.Job) {
 	if err != nil {
 		logger.Error("启动沙箱失败", "err", err)
 		w.publish(ctx, core.NewError(errors.New("启动沙箱失败"), job.BotID))
-		return
+		return err
 	}
 
 	reg := tools.NewSandboxRegistry(box)
 	registerRemind(w.repo, job.BotID, reg)
 
-	err = w.agent.Run(ctx, agent.RunSpec{
+	runErr := w.agent.Run(ctx, agent.RunSpec{
 		BotID:     job.BotID,
 		Reg:       reg,
 		Workspace: box.Workspace(),
@@ -108,14 +328,14 @@ func (w *Worker) RunJob(ctx context.Context, job queue.Job) {
 		}
 		w.publish(ctx, ce)
 	})
-	if err != nil {
+	if runErr != nil {
 		switch ctx.Err() {
 		case context.Canceled:
-			logger.Info("bot 对话已取消", "duration", time.Since(started), "err", err)
+			logger.Info("bot 对话已取消", "duration", time.Since(started), "err", runErr)
 		case context.DeadlineExceeded:
-			logger.Warn("bot 对话超时", "duration", time.Since(started), "err", err)
+			logger.Warn("bot 对话超时", "duration", time.Since(started), "err", runErr)
 		default:
-			logger.Error("bot 运行失败", "duration", time.Since(started), "err", err)
+			logger.Error("bot 运行失败", "duration", time.Since(started), "err", runErr)
 		}
 	} else {
 		logger.Info("bot 对话完成", "duration", time.Since(started))
@@ -130,6 +350,7 @@ func (w *Worker) RunJob(ctx context.Context, job queue.Job) {
 		}
 	}
 	logger.Debug("bot 任务执行结束", "duration", time.Since(started))
+	return runErr
 }
 
 // HibernateBot 在会话空闲超时后触发：销毁容器、打包上传 OSS、清理本地目录并释放节点映射。
@@ -142,7 +363,7 @@ func (w *Worker) HibernateBot(botID int64) {
 		slog.Error("休眠 bot 沙箱失败，保留本地目录与路由", "botID", botID, "err", err)
 		return
 	}
-	if err := w.releaser.ReleaseBot(ctx, botID); err != nil {
+	if err := w.coord.ReleaseBot(ctx, botID); err != nil {
 		slog.Warn("释放 bot 节点映射失败", "botID", botID, "err", err)
 	}
 }
@@ -213,4 +434,46 @@ func (w *Worker) transcript(ctx context.Context, botID int64) string {
 		fmt.Fprintf(&b, "%s: %s\n", row.Role, truncate(row.Content, 500))
 	}
 	return b.String()
+}
+
+func (w *Worker) jobLeaseTTL() time.Duration {
+	if w.leaseTTL > 0 {
+		return w.leaseTTL
+	}
+	return defaultJobLeaseTTL
+}
+
+func (w *Worker) jobLeaseRenewInterval() time.Duration {
+	if w.leaseRenewInterval > 0 {
+		return w.leaseRenewInterval
+	}
+	return defaultJobLeaseRenewInterval
+}
+
+func (w *Worker) jobLeaseSafetyMargin() time.Duration {
+	if w.leaseSafetyMargin > 0 {
+		return w.leaseSafetyMargin
+	}
+	return defaultJobLeaseSafetyMargin
+}
+
+func (w *Worker) jobMaxAttempts() int {
+	if w.maxJobAttempts > 0 {
+		return w.maxJobAttempts
+	}
+	return defaultMaxJobAttempts
+}
+
+func (w *Worker) fallbackScanInterval() time.Duration {
+	if w.scanInterval > 0 {
+		return w.scanInterval
+	}
+	return defaultFallbackScanInterval
+}
+
+func (w *Worker) jobStalePendingGrace() time.Duration {
+	if w.stalePendingGrace > 0 {
+		return w.stalePendingGrace
+	}
+	return defaultStalePendingGrace
 }

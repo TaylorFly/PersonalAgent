@@ -14,7 +14,6 @@ type Config struct {
 	NodeID      string
 	DatabaseURL string
 	JWTSecret   string
-	RabbitMQURL string
 
 	Redis   RedisConfig
 	OSS     OSSConfig
@@ -69,7 +68,6 @@ func Load() (*Config, error) {
 		NodeID:      resolveNodeID(),
 		DatabaseURL: require("DATABASE_URL"),
 		JWTSecret:   require("JWT_SECRET"),
-		RabbitMQURL: strings.TrimSpace(os.Getenv("RABBITMQ_URL")),
 
 		Redis: RedisConfig{
 			Addr:     envOr("REDIS_ADDR", "127.0.0.1:6379"),
