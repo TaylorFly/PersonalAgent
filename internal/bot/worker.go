@@ -33,7 +33,7 @@ const (
 type workerStore interface {
 	taskStore
 	contextStore
-	AppendHistory(ctx context.Context, chatHistory *ChatHistory) error
+	AppendHistoryForJob(ctx context.Context, jobID int64, nodeID string, epoch int64, chatHistory *ChatHistory) (bool, error)
 	ListHistory(ctx context.Context, botID int64, limit int) ([]ChatHistory, error)
 	ClaimNextJob(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error)
 	RenewJobLease(ctx context.Context, jobID int64, nodeID string, epoch int64, leaseUntil time.Time) (bool, error)
@@ -98,7 +98,6 @@ func NewWorker(
 		scanInterval:       defaultFallbackScanInterval,
 		stalePendingGrace:  defaultStalePendingGrace,
 	}
-	w.runJobFn = w.runJobBody
 	return w
 }
 
@@ -163,21 +162,23 @@ func (w *Worker) executeJob(parentCtx context.Context, job *BotJob) {
 	defer cancel()
 
 	var leaseLost atomic.Bool
+	markLeaseLost := func() {
+		leaseLost.Store(true)
+		cancel()
+	}
 	leaseCtx, stopLease := context.WithCancel(context.Background())
 	var leaseWG sync.WaitGroup
 	leaseWG.Go(func() {
 		// 在后台续租
-		w.keepJobLease(leaseCtx, job, func() {
-			leaseLost.Store(true)
-			cancel()
-		})
+		w.keepJobLease(leaseCtx, job, markLeaseLost)
 	})
 
-	runFn := w.runJobFn
-	if runFn == nil {
-		runFn = w.runJobBody
+	var runErr error
+	if w.runJobFn != nil {
+		runErr = w.runJobFn(runCtx, job)
+	} else {
+		runErr = w.runJobBody(runCtx, job, &leaseLost, markLeaseLost)
 	}
-	runErr := runFn(runCtx, job)
 
 	stopLease()
 	leaseWG.Wait()
@@ -290,26 +291,37 @@ func (w *Worker) scanActionableJobs(ctx context.Context) {
 }
 
 // runJobBody 执行一条已抢占的 bot 任务（用户消息或定时提醒）。
-func (w *Worker) runJobBody(ctx context.Context, job *BotJob) error {
+func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.Bool, onLeaseLost func()) error {
 	started := time.Now()
 	logger := slog.With("jobID", job.ID, "botID", job.BotID, "userID", job.UserID, "source", job.Source, "epoch", job.Epoch)
 	logger.Info("开始执行 bot 任务")
 
-	// 定时任务首次执行（epoch=1）时写入历史并推送前端，故障接管重试时不重复写用户消息。
-	if job.Source == SourceCron && job.Epoch == 1 {
+	// 定时任务用户消息按 job_id 幂等落库（带 Fencing Token 校验）：
+	// 首次执行或 epoch=1 落库前崩溃后的重试会写入并推送前端；已落库后的故障重试不会重复写入。
+	if job.Source == SourceCron {
 		row := ChatHistory{BotID: job.BotID, Role: RoleUser, Source: job.Source, Content: job.Content}
-		if err := w.repo.AppendHistory(ctx, &row); err != nil {
-			logger.Error("保存定时任务消息失败", "err", err)
+		inserted, err := w.repo.AppendHistoryForJob(ctx, job.ID, w.coord.NodeID(), job.Epoch, &row)
+		if err != nil {
+			if errors.Is(err, ErrJobLeaseLost) {
+				logger.Warn("写入定时任务消息时租约已失效，中止本地执行")
+				if onLeaseLost != nil {
+					onLeaseLost()
+				}
+			} else {
+				logger.Error("保存定时任务消息失败", "err", err)
+			}
 			return err
 		}
-		w.publish(ctx, core.ChatEvent{Type: core.EventUser, Answer: job.Content, BotID: job.BotID})
+		if inserted {
+			w.emitBus(core.ChatEventVO{Type: core.EventUser, BotID: job.BotID, Source: job.Source, Payload: displayPayload(core.ChatEvent{Type: core.EventUser, Answer: job.Content, BotID: job.BotID}), At: time.Now()})
+		}
 	}
 
 	// 获取或冷启动恢复容器；对话结束后不销毁容器，留给高频多轮对话直接复用
 	box, err := w.sandboxes.Acquire(ctx, strconv.FormatInt(job.BotID, 10))
 	if err != nil {
 		logger.Error("启动沙箱失败", "err", err)
-		w.publish(ctx, core.NewError(errors.New("启动沙箱失败"), job.BotID))
+		w.publish(ctx, job, core.NewError(errors.New("启动沙箱失败"), job.BotID), leaseLost, onLeaseLost)
 		return err
 	}
 
@@ -321,12 +333,22 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob) error {
 		Reg:       reg,
 		Workspace: box.Workspace(),
 		Question:  job.Content,
-		Store:     historyStore{repo: w.repo, botID: job.BotID},
+		Store: historyStore{
+			repo:        w.repo,
+			botID:       job.BotID,
+			jobID:       job.ID,
+			nodeID:      w.coord.NodeID(),
+			epoch:       job.Epoch,
+			onLeaseLost: onLeaseLost,
+		},
 	}, func(ce core.ChatEvent) {
+		if leaseLost != nil && leaseLost.Load() {
+			return
+		}
 		if ce.Type == core.EventError && ctx.Err() != nil {
 			ce = core.NewError(errors.New("已停止"), job.BotID)
 		}
-		w.publish(ctx, ce)
+		w.publish(ctx, job, ce, leaseLost, onLeaseLost)
 	})
 	if runErr != nil {
 		switch ctx.Err() {
@@ -368,13 +390,29 @@ func (w *Worker) HibernateBot(botID int64) {
 	}
 }
 
-// publish 把一次 agent 事件推给前端，并落进 chat_history。
-func (w *Worker) publish(ctx context.Context, ev core.ChatEvent) {
+func (w *Worker) emitBus(vo core.ChatEventVO) {
+	if w.bus != nil {
+		w.bus.Publish(vo.BotID, vo)
+	}
+}
+
+// publish 把一次 agent 事件落进 chat_history（携带 Fencing Token）后再推给前端。
+// 若租约已失效，拒绝落库、禁止推送 SSE 并触发 onLeaseLost 立即中止本地执行。
+func (w *Worker) publish(ctx context.Context, job *BotJob, ev core.ChatEvent, leaseLost *atomic.Bool, onLeaseLost func()) {
+	if leaseLost != nil && leaseLost.Load() {
+		return
+	}
+
 	vo := core.ChatEventVO{Type: ev.Type, BotID: ev.BotID, Payload: displayPayload(ev), At: time.Now()}
-	w.bus.Publish(ev.BotID, vo)
 
 	botID := ev.BotID
 	chatHistory := ChatHistory{BotID: botID, Source: SourceUser}
+	if job != nil && job.Source != "" {
+		chatHistory.Source = job.Source
+	}
+
+	// EventError不需要写DB
+	needPersist := true
 	switch ev.Type {
 	case core.EventToolCall:
 		chatHistory.Role = RoleAssistant
@@ -407,12 +445,32 @@ func (w *Worker) publish(ctx context.Context, ev core.ChatEvent) {
 		chatHistory.Role = RoleAssistant
 		chatHistory.Content = ev.Answer
 	default:
-		return
+		needPersist = false
 	}
 
-	if err := w.repo.AppendHistory(ctx, &chatHistory); err != nil {
-		slog.Error("追加对话历史失败", "botID", botID, "eventType", ev.Type, "err", err)
+	if needPersist && job != nil {
+		inserted, err := w.repo.AppendHistoryForJob(ctx, job.ID, w.coord.NodeID(), job.Epoch, &chatHistory)
+		if errors.Is(err, ErrJobLeaseLost) {
+			slog.Warn("写入对话历史时任务租约已失效，放弃落库与推送并中止执行", "jobID", job.ID, "botID", botID, "epoch", job.Epoch, "eventType", ev.Type)
+			if onLeaseLost != nil {
+				onLeaseLost()
+			}
+			return
+		}
+		if err != nil {
+			slog.Error("追加对话历史失败", "jobID", job.ID, "botID", botID, "epoch", job.Epoch, "eventType", ev.Type, "err", err)
+			if ctx.Err() != nil {
+				return
+			}
+		} else if !inserted {
+			return
+		}
 	}
+
+	if leaseLost != nil && leaseLost.Load() {
+		return
+	}
+	w.emitBus(vo)
 }
 
 // transcript 把最近的对话压成纯文本给记忆整理任务。

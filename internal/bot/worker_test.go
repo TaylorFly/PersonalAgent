@@ -8,26 +8,39 @@ import (
 	"testing"
 	"time"
 
+	"gin-learn/internal/agent/core"
 	"gin-learn/internal/agent/queue"
 )
 
 type fakeWorkerStore struct {
-	claimFn   func(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error)
-	renewFn   func(ctx context.Context, jobID int64, nodeID string, epoch int64, leaseUntil time.Time) (bool, error)
-	finishFn  func(ctx context.Context, jobID int64, nodeID string, epoch int64, status string) (bool, error)
-	listActFn func(ctx context.Context, now, stalePendingBefore time.Time, limit int) ([]int64, error)
+	claimFn       func(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error)
+	renewFn       func(ctx context.Context, jobID int64, nodeID string, epoch int64, leaseUntil time.Time) (bool, error)
+	finishFn      func(ctx context.Context, jobID int64, nodeID string, epoch int64, status string) (bool, error)
+	listActFn     func(ctx context.Context, now, stalePendingBefore time.Time, limit int) ([]int64, error)
+	appendHistFn  func(ctx context.Context, jobID int64, nodeID string, epoch int64, chatHistory *ChatHistory) (bool, error)
+	saveSummaryFn func(ctx context.Context, jobID int64, nodeID string, epoch int64, botID int64, summary string, firstKeptID int64, tokensBefore int) error
 }
 
-func (f *fakeWorkerStore) GetBot(context.Context, int64) (*Bot, error)    { return &Bot{}, nil }
-func (f *fakeWorkerStore) CreateTask(context.Context, *BotTask) error     { return nil }
+func (f *fakeWorkerStore) GetBot(context.Context, int64) (*Bot, error) { return &Bot{}, nil }
+func (f *fakeWorkerStore) CreateTask(context.Context, *BotTask) error  { return nil }
 func (f *fakeWorkerStore) GetContext(context.Context, int64) (*BotContext, error) {
 	return &BotContext{}, nil
 }
-func (f *fakeWorkerStore) SaveSummary(context.Context, int64, string, int64, int) error { return nil }
+func (f *fakeWorkerStore) SaveSummaryForJob(ctx context.Context, jobID int64, nodeID string, epoch int64, botID int64, summary string, firstKeptID int64, tokensBefore int) error {
+	if f.saveSummaryFn != nil {
+		return f.saveSummaryFn(ctx, jobID, nodeID, epoch, botID, summary, firstKeptID, tokensBefore)
+	}
+	return nil
+}
 func (f *fakeWorkerStore) ListHistorySince(context.Context, int64, int64) ([]ChatHistory, error) {
 	return nil, nil
 }
-func (f *fakeWorkerStore) AppendHistory(context.Context, *ChatHistory) error { return nil }
+func (f *fakeWorkerStore) AppendHistoryForJob(ctx context.Context, jobID int64, nodeID string, epoch int64, chatHistory *ChatHistory) (bool, error) {
+	if f.appendHistFn != nil {
+		return f.appendHistFn(ctx, jobID, nodeID, epoch, chatHistory)
+	}
+	return true, nil
+}
 func (f *fakeWorkerStore) ListHistory(context.Context, int64, int) ([]ChatHistory, error) {
 	return nil, nil
 }
@@ -274,5 +287,160 @@ func TestSendMessagePersistsEvenIfWakeFailsAndPropagatesBusy(t *testing.T) {
 	svBusy := NewBotService(storeBusy, &fakeWorkerQueue{}, nil)
 	if err := svBusy.SendMessage(context.Background(), 1, 7, "hello"); !errors.Is(err, queue.ErrBusy) {
 		t.Fatalf("待执行任务满时应返回 queue.ErrBusy，实际: %v", err)
+	}
+}
+
+func TestPublishDropsSSEAndTriggersLeaseLostOnFencingReject(t *testing.T) {
+	bus := core.NewEventBus(nil)
+	ch, unsub := bus.Subscribe(42)
+	defer unsub()
+
+	var (
+		gotJobID int64
+		gotNode  string
+		gotEpoch int64
+		lost     atomic.Bool
+	)
+	w := &Worker{
+		bus:   bus,
+		coord: &fakeCoord{nodeID: "node-old"},
+		repo: &fakeWorkerStore{
+			appendHistFn: func(ctx context.Context, jobID int64, nodeID string, epoch int64, h *ChatHistory) (bool, error) {
+				gotJobID = jobID
+				gotNode = nodeID
+				gotEpoch = epoch
+				return false, ErrJobLeaseLost
+			},
+		},
+	}
+
+	job := &BotJob{ID: 77, BotID: 42, Epoch: 1, Source: SourceUser}
+	w.publish(context.Background(), job, core.NewAnswer("stale answer", 42), &lost, func() {
+		lost.Store(true)
+	})
+
+	if gotJobID != 77 || gotNode != "node-old" || gotEpoch != 1 {
+		t.Fatalf("Fencing 参数传递错误: jobID=%d node=%q epoch=%d", gotJobID, gotNode, gotEpoch)
+	}
+	if !lost.Load() {
+		t.Fatal("写库遇到 ErrJobLeaseLost 应立即触发 onLeaseLost")
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("租约失效后不应向 SSE 推送事件，却收到: %+v", ev)
+	default:
+	}
+}
+
+func TestPublishSkipsWriteAndSSEWhenLeaseAlreadyLost(t *testing.T) {
+	bus := core.NewEventBus(nil)
+	ch, unsub := bus.Subscribe(42)
+	defer unsub()
+
+	var dbCalled atomic.Bool
+	w := &Worker{
+		bus:   bus,
+		coord: &fakeCoord{nodeID: "node-old"},
+		repo: &fakeWorkerStore{
+			appendHistFn: func(ctx context.Context, jobID int64, nodeID string, epoch int64, h *ChatHistory) (bool, error) {
+				dbCalled.Store(true)
+				return true, nil
+			},
+		},
+	}
+
+	var lost atomic.Bool
+	lost.Store(true)
+	job := &BotJob{ID: 77, BotID: 42, Epoch: 1, Source: SourceUser}
+
+	w.publish(context.Background(), job, core.NewAnswer("stale", 42), &lost, nil)
+	w.publish(context.Background(), job, core.NewError(errors.New("已停止"), 42), &lost, nil)
+
+	if dbCalled.Load() {
+		t.Fatal("租约已标记失效时不应再尝试写库")
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("租约已标记失效时不应再推送 SSE（含 Error 事件），却收到: %+v", ev)
+	default:
+	}
+}
+
+func TestPublishPersistsWithFencingThenEmitsSSE(t *testing.T) {
+	bus := core.NewEventBus(nil)
+	ch, unsub := bus.Subscribe(42)
+	defer unsub()
+
+	var persisted *ChatHistory
+	w := &Worker{
+		bus:   bus,
+		coord: &fakeCoord{nodeID: "node-new"},
+		repo: &fakeWorkerStore{
+			appendHistFn: func(ctx context.Context, jobID int64, nodeID string, epoch int64, h *ChatHistory) (bool, error) {
+				cp := *h
+				cp.JobID = jobID
+				cp.JobEpoch = epoch
+				persisted = &cp
+				return true, nil
+			},
+		},
+	}
+
+	var lost atomic.Bool
+	job := &BotJob{ID: 88, BotID: 42, Epoch: 2, Source: SourceUser}
+	w.publish(context.Background(), job, core.NewAnswer("fresh answer", 42), &lost, func() {
+		lost.Store(true)
+	})
+
+	if lost.Load() {
+		t.Fatal("正常写入不应触发 leaseLost")
+	}
+	if persisted == nil || persisted.JobID != 88 || persisted.JobEpoch != 2 || persisted.Content != "fresh answer" {
+		t.Fatalf("持久化结果不符合预期: %+v", persisted)
+	}
+	select {
+	case ev := <-ch:
+		if ev.Type != core.EventAnswer || ev.Payload != "fresh answer" {
+			t.Fatalf("SSE 事件不符合预期: %+v", ev)
+		}
+	default:
+		t.Fatal("写库成功后应推送 SSE 事件")
+	}
+}
+
+func TestHistoryStoreSaveTriggersLeaseLostOnFencingReject(t *testing.T) {
+	var (
+		gotJobID int64
+		gotNode  string
+		gotEpoch int64
+		lost     atomic.Bool
+	)
+	store := historyStore{
+		repo: &fakeWorkerStore{
+			saveSummaryFn: func(ctx context.Context, jobID int64, nodeID string, epoch int64, botID int64, summary string, firstKeptID int64, tokensBefore int) error {
+				gotJobID = jobID
+				gotNode = nodeID
+				gotEpoch = epoch
+				return ErrJobLeaseLost
+			},
+		},
+		botID:  42,
+		jobID:  91,
+		nodeID: "node-old",
+		epoch:  1,
+		onLeaseLost: func() {
+			lost.Store(true)
+		},
+	}
+
+	err := store.Save(context.Background(), "sum", 10, 1000)
+	if !errors.Is(err, ErrJobLeaseLost) {
+		t.Fatalf("期望返回 ErrJobLeaseLost，实际: %v", err)
+	}
+	if gotJobID != 91 || gotNode != "node-old" || gotEpoch != 1 {
+		t.Fatalf("SaveSummaryForJob 参数不符: jobID=%d node=%q epoch=%d", gotJobID, gotNode, gotEpoch)
+	}
+	if !lost.Load() {
+		t.Fatal("摘要保存遇到 ErrJobLeaseLost 应触发 onLeaseLost")
 	}
 }

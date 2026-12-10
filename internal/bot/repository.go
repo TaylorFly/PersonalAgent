@@ -80,6 +80,50 @@ func (repo *BotRepository) AppendHistory(ctx context.Context, chatHistory *ChatH
 	return repo.db.WithContext(ctx).Create(chatHistory).Error
 }
 
+// AppendHistoryForJob 携带 Fencing Token（jobID + nodeID + epoch）写入对话历史：
+// 在同一事务内锁定对应 bot_jobs 行并校验租约归属，防止假死旧节点苏醒后写穿 chat_history。
+// 若任务已非当前节点当前纪元持有，返回 (false, ErrJobLeaseLost)；
+// 若写入的是 RoleUser（如定时任务首条消息），则关联 job_epoch=0 且按 job_id 幂等去重，已存在时返回 (false, nil)。
+func (repo *BotRepository) AppendHistoryForJob(ctx context.Context, jobID int64, nodeID string, epoch int64, chatHistory *ChatHistory) (bool, error) {
+	inserted := false
+	err := repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var active BotJob
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id").
+			Where("id = ? AND status = ? AND owner_node = ? AND epoch = ?", jobID, JobStatusRunning, nodeID, epoch).
+			First(&active).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrJobLeaseLost
+		}
+		if err != nil {
+			return err
+		}
+
+		chatHistory.JobID = jobID
+		if chatHistory.Role == RoleUser {
+			chatHistory.JobEpoch = 0
+			var existing int64
+			if err := tx.Model(&ChatHistory{}).
+				Where("job_id = ? AND role = ?", jobID, RoleUser).
+				Count(&existing).Error; err != nil {
+				return err
+			}
+			if existing > 0 {
+				return nil
+			}
+		} else {
+			chatHistory.JobEpoch = epoch
+		}
+
+		if err := tx.Create(chatHistory).Error; err != nil {
+			return err
+		}
+		inserted = true
+		return nil
+	})
+	return inserted, err
+}
+
 // DeleteHistory 回滚一条刚写入的历史（入队失败时用）。
 func (repo *BotRepository) DeleteHistory(ctx context.Context, id int64) error {
 	return repo.db.WithContext(ctx).Delete(&ChatHistory{}, id).Error
@@ -95,21 +139,34 @@ func (repo *BotRepository) GetContext(ctx context.Context, botID int64) (*BotCon
 	return &state, err
 }
 
-// SaveSummary 记下新摘要和水位线。没有行就插，有就覆盖。
-func (repo *BotRepository) SaveSummary(ctx context.Context, botID int64, summary string, firstKeptID int64, tokensBefore int) error {
-	row := map[string]any{
-		"bot_id":        botID,
-		"summary":       summary,
-		"first_kept_id": firstKeptID,
-		"tokens_before": tokensBefore,
-	}
-	return repo.db.WithContext(ctx).
-		Clauses(clause.OnConflict{
+// SaveSummaryForJob 携带 Fencing Token 记下新摘要和水位线，防止假死旧节点覆盖 bot_context。
+func (repo *BotRepository) SaveSummaryForJob(ctx context.Context, jobID int64, nodeID string, epoch int64, botID int64, summary string, firstKeptID int64, tokensBefore int) error {
+	return repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var active BotJob
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id").
+			Where("id = ? AND status = ? AND owner_node = ? AND epoch = ?", jobID, JobStatusRunning, nodeID, epoch).
+			First(&active).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrJobLeaseLost
+		}
+		if err != nil {
+			return err
+		}
+
+		row := map[string]any{
+			"bot_id":        botID,
+			"summary":       summary,
+			"first_kept_id": firstKeptID,
+			"tokens_before": tokensBefore,
+		}
+		return tx.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "bot_id"}},
 			DoUpdates: clause.AssignmentColumns([]string{"summary", "first_kept_id", "tokens_before"}),
 		}).
-		Table("bot_context").
-		Create(row).Error
+			Table("bot_context").
+			Create(row).Error
+	})
 }
 
 // ListHistorySince 取 id > afterID 的聊天记录（正序）。0 表示全部。
@@ -186,13 +243,15 @@ func (repo *BotRepository) CreateUserMessageAndJob(ctx context.Context, history 
 				return queue.ErrBusy
 			}
 		}
-		if err := tx.Create(history).Error; err != nil {
-			return err
-		}
 		if job.Status == "" {
 			job.Status = JobStatusPending
 		}
-		return tx.Create(job).Error
+		if err := tx.Create(job).Error; err != nil {
+			return err
+		}
+		history.JobID = job.ID
+		history.JobEpoch = 0
+		return tx.Create(history).Error
 	})
 }
 
@@ -252,14 +311,17 @@ func (repo *BotRepository) ClaimNextJob(ctx context.Context, botID int64, nodeID
 				// 已有节点持有有效租约正在执行，不并发启动第二条
 				return nil
 			}
-			// 租约已过期：超限则标失败并继续看下一条，否则递增 epoch 接管
+			// 租约已过期：超限则标失败并清理半成品历史，否则递增 epoch 接管并清理旧纪元半成品历史
 			if maxAttempts > 0 && running.Epoch >= int64(maxAttempts) {
 				if err := tx.Model(&BotJob{}).
 					Where("id = ? AND status = ? AND epoch = ?", running.ID, JobStatusRunning, running.Epoch).
 					Updates(map[string]any{"status": JobStatusFailed, "lease_until": nil}).Error; err != nil {
 					return err
 				}
-				slog.Error("过期任务达到最大尝试次数，标记失败", "jobID", running.ID, "botID", botID, "epoch", running.Epoch)
+				if err := tx.Where("job_id = ? AND job_epoch > 0", running.ID).Delete(&ChatHistory{}).Error; err != nil {
+					return err
+				}
+				slog.Error("过期任务达到最大尝试次数，标记失败并清理半成品历史", "jobID", running.ID, "botID", botID, "epoch", running.Epoch)
 			} else {
 				nextEpoch := running.Epoch + 1
 				if err := tx.Model(&BotJob{}).
@@ -269,6 +331,10 @@ func (repo *BotRepository) ClaimNextJob(ctx context.Context, botID int64, nodeID
 						"epoch":       nextEpoch,
 						"lease_until": leaseUntil,
 					}).Error; err != nil {
+					return err
+				}
+				// 当前成功抢占一条未完成的job，则将之前的Agent产生的对话历史删除
+				if err := tx.Where("job_id = ? AND job_epoch > 0 AND job_epoch < ?", running.ID, nextEpoch).Delete(&ChatHistory{}).Error; err != nil {
 					return err
 				}
 				running.OwnerNode = nodeID

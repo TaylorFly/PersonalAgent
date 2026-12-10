@@ -24,6 +24,8 @@ type ChatHistory struct {
 	BotID     int64           `json:"bot_id"`
 	Role      string          `gorm:"size:16" json:"role"`                // system, user, assistant, tool
 	Source    string          `gorm:"size:16;default:user" json:"source"` // user, cron
+	JobID     int64           `json:"job_id"`
+	JobEpoch  int64           `json:"job_epoch"`
 	Content   string          `gorm:"type:mediumtext" json:"content"`
 	Payload   json.RawMessage `json:"payload"`
 	CreatedAt time.Time       `json:"created_at"`

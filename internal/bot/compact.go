@@ -5,6 +5,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 
 	"gin-learn/internal/agent"
 )
@@ -12,12 +13,16 @@ import (
 type contextStore interface {
 	GetContext(ctx context.Context, botID int64) (*BotContext, error)
 	ListHistorySince(ctx context.Context, botID, afterID int64) ([]ChatHistory, error)
-	SaveSummary(ctx context.Context, botID int64, summary string, firstKeptID int64, tokensBefore int) error
+	SaveSummaryForJob(ctx context.Context, jobID int64, nodeID string, epoch int64, botID int64, summary string, firstKeptID int64, tokensBefore int) error
 }
 
 type historyStore struct {
-	repo  contextStore
-	botID int64
+	repo        contextStore
+	botID       int64
+	jobID       int64
+	nodeID      string
+	epoch       int64
+	onLeaseLost func()
 }
 
 // Load 读水位线之后的全部历史，转成 agent 能用的形状。
@@ -43,5 +48,9 @@ func (s historyStore) Load(ctx context.Context) (string, []agent.Item, error) {
 }
 
 func (s historyStore) Save(ctx context.Context, summary string, keepFromID int64, tokensBefore int) error {
-	return s.repo.SaveSummary(ctx, s.botID, summary, keepFromID, tokensBefore)
+	err := s.repo.SaveSummaryForJob(ctx, s.jobID, s.nodeID, s.epoch, s.botID, summary, keepFromID, tokensBefore)
+	if errors.Is(err, ErrJobLeaseLost) && s.onLeaseLost != nil {
+		s.onLeaseLost()
+	}
+	return err
 }
