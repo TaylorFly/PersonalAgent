@@ -402,13 +402,13 @@ func (repo *BotRepository) FinishJob(ctx context.Context, jobID int64, nodeID st
 	return res.RowsAffected == 1, nil
 }
 
-// ListActionableBotIDs 扫描存在超时未续约 running 任务或滞留 pending 任务的 bot_id，供兜底恢复唤醒。
+// ListActionableBotIDs 扫描存在超时未续约 running 任务，或无 running 任务却滞留的 pending 任务的 bot_id，供兜底恢复唤醒。
 func (repo *BotRepository) ListActionableBotIDs(ctx context.Context, now, stalePendingBefore time.Time, limit int) ([]int64, error) {
 	var botIDs []int64
 	err := repo.db.WithContext(ctx).Model(&BotJob{}).
 		Distinct("bot_id").
-		Where("(status = ? AND (lease_until IS NULL OR lease_until <= ?)) OR (status = ? AND updated_at <= ?)",
-			JobStatusRunning, now, JobStatusPending, stalePendingBefore).
+		Where("(status = ? AND (lease_until IS NULL OR lease_until <= ?)) OR (status = ? AND updated_at <= ? AND NOT EXISTS (SELECT 1 FROM bot_jobs r WHERE r.bot_id = bot_jobs.bot_id AND r.status = ?))",
+			JobStatusRunning, now, JobStatusPending, stalePendingBefore, JobStatusRunning).
 		Limit(limit).
 		Pluck("bot_id", &botIDs).Error
 	return botIDs, err
