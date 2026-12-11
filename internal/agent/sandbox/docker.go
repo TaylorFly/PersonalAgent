@@ -131,7 +131,10 @@ func (d *Docker) ExecWithStdin(ctx context.Context, command string, data []byte,
 	return d.run(ctx, command, data, timeout)
 }
 
-func (d *Docker) run(ctx context.Context, command string, stdin []byte, timeout time.Duration) (Result, error) {
+func (d *Docker) run(parentCtx context.Context, command string, stdin []byte, timeout time.Duration) (Result, error) {
+	if err := parentCtx.Err(); err != nil {
+		return Result{}, err
+	}
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
@@ -139,12 +142,16 @@ func (d *Docker) run(ctx context.Context, command string, stdin []byte, timeout 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	if err := parentCtx.Err(); err != nil {
+		return Result{}, err
+	}
+
+	cmdCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	// 用容器内的 timeout 终止子命令，避免外层超时后容器内进程残留
 	script := fmt.Sprintf("timeout -k 2s %d bash -lc %s", int(timeout.Seconds()), Quote(command))
-	cmd := exec.CommandContext(ctx, "docker", "exec", "-i", "-w", Workspace, d.name, "sh", "-c", script)
+	cmd := exec.CommandContext(cmdCtx, "docker", "exec", "-i", "-w", Workspace, d.name, "sh", "-c", script)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -160,11 +167,13 @@ func (d *Docker) run(ctx context.Context, command string, stdin []byte, timeout 
 
 	var exitErr *exec.ExitError
 	switch {
+	case parentCtx.Err() != nil:
+		return res, parentCtx.Err()
 	case err == nil:
 		return res, nil
 	case errors.As(err, &exitErr):
 		res.ExitCode = exitErr.ExitCode()
-		res.TimedOut = res.ExitCode == 124 // GNU timeout 超时固定返回 124
+		res.TimedOut = res.ExitCode == 124 || errors.Is(cmdCtx.Err(), context.DeadlineExceeded) // GNU timeout 超时固定返回 124
 		return res, nil
 	default:
 		return res, err

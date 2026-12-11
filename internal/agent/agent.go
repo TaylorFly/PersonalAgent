@@ -75,6 +75,10 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 	botID := runSpec.BotID
 	reg := runSpec.Reg
 
+	if err := ctx.Err(); err != nil {
+		return fail(emit, err, botID)
+	}
+
 	prompts := runSpec.Prompts
 	if runSpec.Store != nil {
 		summary, items, err := runSpec.Store.Load(ctx)
@@ -85,6 +89,10 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 	}
 
 	for step := range maxSteps {
+		if err := ctx.Err(); err != nil {
+			return fail(emit, err, botID)
+		}
+
 		// 每步之前给压缩一次机会：真正堆上下文的是循环里的工具结果
 		next, err := a.compact(ctx, runSpec, prompts)
 		if err != nil {
@@ -102,6 +110,9 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 		if err != nil {
 			return fail(emit, fmt.Errorf("%w: %v", ErrLLM, err), botID)
 		}
+		if err := ctx.Err(); err != nil {
+			return fail(emit, err, botID)
+		}
 		if len(resp.Choices) == 0 {
 			return fail(emit, fmt.Errorf("%w: 模型没有返回 choices", ErrLLM), botID)
 		}
@@ -116,9 +127,15 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 		}
 
 		for _, tc := range msg.ToolCalls {
+			if err := ctx.Err(); err != nil {
+				return fail(emit, err, botID)
+			}
 			emit(core.NewToolCall(tc, botID))
 			started := time.Now()
 			out, err := reg.Run(ctx, tc.Function.Name, json.RawMessage(tc.Function.Arguments))
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return fail(emit, ctxErr, botID)
+			}
 
 			if err != nil {
 				slog.Warn("工具调用失败", "botID", botID, "tool", tc.Function.Name, "toolCallID", tc.ID, "duration", time.Since(started), "err", err)
