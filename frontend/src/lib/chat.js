@@ -46,6 +46,7 @@ export async function loadSessions() {
     title: b.name || '新对话',
     at: Date.now(),
     messages: [],
+    lastEventId: 0,
   }))
   if (!sessions.value.some((s) => s.id === activeId.value)) {
     activeId.value = sessions.value[0]?.id || ''
@@ -65,7 +66,13 @@ export async function createSession(title = '新对话') {
     }
     throw err // 调用方展示错误：弹窗里看不到聊天区的 notice
   }
-  sessions.value.unshift({ id: String(res.id), title, at: Date.now(), messages: [] })
+  sessions.value.unshift({
+    id: String(res.id),
+    title,
+    at: Date.now(),
+    messages: [],
+    lastEventId: 0,
+  })
   activeId.value = sessions.value[0].id
   openStream(active.value)
   return res.id
@@ -91,13 +98,20 @@ export async function loadHistory(id) {
     return fail(err, '加载历史失败')
   }
   const mark = { tool_call: '→ ', tool_result: '← ' }
-  session.messages = (vos || []).map((vo) => ({
-    id: newId(),
-    role: vo.type === 'user' ? 'user' : vo.type in mark ? 'tool' : 'assistant',
-    content: (mark[vo.type] || '') + (vo.payload || '（空）'),
-    source: vo.source,
-    at: Date.parse(vo.at) || Date.now(),
-  }))
+  let maxId = 0
+  session.messages = (vos || []).map((vo) => {
+    const eventId = Number(vo.id) || 0
+    if (eventId > maxId) maxId = eventId
+    return {
+      id: newId(),
+      eventId,
+      role: vo.type === 'user' ? 'user' : vo.type in mark ? 'tool' : 'assistant',
+      content: (mark[vo.type] || '') + (vo.payload || '（空）'),
+      source: vo.source,
+      at: Date.parse(vo.at) || Date.now(),
+    }
+  })
+  session.lastEventId = maxId
 }
 
 export async function removeSession(id) {
@@ -125,14 +139,14 @@ export function reset() {
 // 工具输出可能是整份文件，气泡里只显示开头
 const short = (s = '', n = 400) => (s.length > n ? s.slice(0, n) + '…' : s)
 
-function addMessage(session, role, content, at = Date.now(), source) {
-  session.messages.push({ id: newId(), role, content, at, source })
+function addMessage(session, role, content, at = Date.now(), source, eventId = 0, optimistic = false) {
+  session.messages.push({ id: newId(), eventId, optimistic, role, content, at, source })
   session.at = Date.now()
   // 返回数组里的元素（响应式代理），直接改原始对象不会触发重新渲染
   return session.messages[session.messages.length - 1]
 }
 
-// 一条常驻的事件流。切会话、登出才断；断了重连，缺口用 /history 补。
+// 一条常驻的事件流。切会话、登出才断；断了重连时带上 after_id，由服务端补齐缺口并去重。
 async function openStream(session) {
   if (!session || streams.has(session.id) || !/^\d+$/.test(String(session.id))) return
 
@@ -142,7 +156,9 @@ async function openStream(session) {
   try {
     while (!ctrl.signal.aborted) {
       try {
-        await api.stream(session.id, (ev) => applyEvent(session, ev), ctrl.signal)
+        await api.stream(session.id, (ev) => applyEvent(session, ev), ctrl.signal, {
+          afterId: session.lastEventId || 0,
+        })
       } catch (err) {
         if (err.name === 'AbortError' || ctrl.signal.aborted) return
         if (err.status === 401) {
@@ -153,10 +169,7 @@ async function openStream(session) {
       }
       if (ctrl.signal.aborted) return
 
-      // 服务端不补发漏掉的事件：重连后直接以 /history 为准，简单且不会错
-      await loadHistory(session.id)
-      session.pending = false
-      // 后端重启、网关超时都会让流结束，等一会儿再连，别打爆后端
+      // 后端重启、网关超时都会让流结束，等一会儿再带 lastEventId 重连，服务端自动补齐缺口
       await new Promise((r) => setTimeout(r, 2000))
     }
   } finally {
@@ -172,32 +185,51 @@ function closeStream(id) {
 }
 
 // 服务端推来的一条事件 -> 界面上的一个气泡。
-// user 事件只有定时任务会产生：用户自己发的消息前端已经乐观插入了，不会再推一遍。
+// 带单调递增 id：客户端也做一次兜底去重，并对本地乐观插入的 user 消息做 id 绑定避免重复渲染。
 function applyEvent(session, ev) {
   notice.value = '' // 有事件说明连接是通的，清掉"正在重连"
+  const evId = Number(ev.id) || 0
+  if (evId > 0) {
+    if (evId <= (session.lastEventId || 0)) return
+    session.lastEventId = evId
+    if (session.messages.some((m) => m.eventId === evId)) return
+  }
+
   const at = Date.parse(ev.at) || Date.now()
   const p = ev.payload || ''
 
   switch (ev.type) {
     case 'answer':
-      addMessage(session, 'assistant', p || '（空回复）', at)
+      addMessage(session, 'assistant', p || '（空回复）', at, ev.source, evId)
       session.pending = false
       break
     case 'error':
-      addMessage(session, 'assistant', `出错了：${p}`, at)
+      addMessage(session, 'assistant', `出错了：${p}`, at, ev.source, evId)
       session.pending = false
       break
     case 'tool_call':
       session.pending = true
-      addMessage(session, 'tool', `→ ${short(p)}`, at)
+      addMessage(session, 'tool', `→ ${short(p)}`, at, ev.source, evId)
       break
     case 'tool_result':
-      addMessage(session, 'tool', `← ${short(p)}`, at)
+      addMessage(session, 'tool', `← ${short(p)}`, at, ev.source, evId)
       break
-    case 'user': // 定时任务的提问
+    case 'user': {
+      if (ev.source !== 'cron') {
+        const pendingUser = session.messages.find(
+          (m) => m.role === 'user' && m.optimistic && !m.eventId,
+        )
+        if (pendingUser) {
+          pendingUser.eventId = evId
+          pendingUser.optimistic = false
+          pendingUser.at = at
+          break
+        }
+      }
       session.pending = true
-      addMessage(session, 'user', p, at, ev.source)
+      addMessage(session, 'user', p, at, ev.source, evId)
       break
+    }
   }
 }
 
@@ -215,15 +247,20 @@ export async function send(text) {
   const session = active.value // 一定要从数组里取，直接 push 到新对象不会触发响应式
   if (!session) return
 
-  addMessage(session, 'user', content)
+  const optimisticMsg = addMessage(session, 'user', content, Date.now(), 'user', 0, true)
   if (session.messages.length === 1) session.title = content.slice(0, 20)
   session.pending = true
   openStream(session) // 第一次发言时保证流是连着的
 
   try {
-    await api.sendMessage(session.id, content)
+    const res = await api.sendMessage(session.id, content)
+    if (res?.id && !optimisticMsg.eventId) {
+      optimisticMsg.eventId = Number(res.id) || 0
+    }
+    optimisticMsg.optimistic = false
     notice.value = ''
   } catch (err) {
+    optimisticMsg.optimistic = false
     session.pending = false
     if (err.status === 401) router.replace('/login')
     else fail(err, '发送失败')

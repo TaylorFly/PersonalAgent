@@ -67,31 +67,38 @@ func parseAssistantToolCalls(row ChatHistory) (assistantToolCallsPayload, error)
 	return payload, nil
 }
 
-// rowToVO 把一行 chat_history 转成前端展示事件（payload 已截断）。
+// rowToVO 把一行 chat_history 转成前端展示事件（payload 已截断），并复用 chat_history.id 作为事件 ID。
 func rowToVO(row ChatHistory) (*core.ChatEventVO, error) {
+	var vo *core.ChatEventVO
 	switch row.Role {
 	case RoleSystem:
 		return nil, nil
 	case RoleUser:
-		return &core.ChatEventVO{Type: core.EventUser, Payload: truncatePayload(row.Content)}, nil
+		vo = &core.ChatEventVO{Type: core.EventUser, Payload: truncatePayload(row.Content)}
 	case RoleTool:
-		return &core.ChatEventVO{Type: core.EventToolResult, Payload: truncatePayload(row.Content)}, nil
+		vo = &core.ChatEventVO{Type: core.EventToolResult, Payload: truncatePayload(row.Content)}
 	case RoleAssistant:
 		payload, err := parseAssistantToolCalls(row)
 		if err != nil {
 			return nil, err
 		}
 		if len(payload.ToolCalls) == 0 {
-			return &core.ChatEventVO{Type: core.EventAnswer, Payload: row.Content}, nil
+			vo = &core.ChatEventVO{Type: core.EventAnswer, Payload: row.Content}
+		} else {
+			first := payload.ToolCalls[0]
+			vo = &core.ChatEventVO{
+				Type:    core.EventToolCall,
+				Payload: truncatePayload(first.Function.Name + ": " + first.Function.Arguments),
+			}
 		}
-		first := payload.ToolCalls[0]
-		return &core.ChatEventVO{
-			Type:    core.EventToolCall,
-			Payload: truncatePayload(first.Function.Name + ": " + first.Function.Arguments),
-		}, nil
 	default:
 		return nil, fmt.Errorf("未知的消息角色 %q（id=%d）", row.Role, row.ID)
 	}
+	vo.ID = row.ID
+	vo.BotID = row.BotID
+	vo.Source = row.Source
+	vo.At = row.CreatedAt
+	return vo, nil
 }
 
 // rowToPrompt 把一行 chat_history 转成发给模型的完整消息（内容不截断，保留 tool_calls / tool_call_id）。

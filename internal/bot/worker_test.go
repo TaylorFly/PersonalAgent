@@ -253,21 +253,40 @@ func TestFallbackScannerWakesActionableBots(t *testing.T) {
 }
 
 type fakeServiceStore struct {
-	createErr error
-	created   int
+	createErr    error
+	created      int
+	nextHistID   int64
+	history      []ChatHistory
+	historySince func(ctx context.Context, botID, afterID int64) ([]ChatHistory, error)
 }
 
 func (f *fakeServiceStore) CreateBot(context.Context, *Bot) error            { return nil }
 func (f *fakeServiceStore) ListBots(context.Context, int64) ([]*Bot, error)  { return nil, nil }
 func (f *fakeServiceStore) RemoveBot(context.Context, int64, int64) error    { return nil }
 func (f *fakeServiceStore) ListHistory(context.Context, int64, int) ([]ChatHistory, error) {
-	return nil, nil
+	return append([]ChatHistory(nil), f.history...), nil
 }
-func (f *fakeServiceStore) CreateUserMessageAndJob(_ context.Context, _ *ChatHistory, _ *BotJob, _ int) error {
+func (f *fakeServiceStore) ListHistorySince(ctx context.Context, botID, afterID int64) ([]ChatHistory, error) {
+	if f.historySince != nil {
+		return f.historySince(ctx, botID, afterID)
+	}
+	var out []ChatHistory
+	for _, row := range f.history {
+		if row.BotID == botID && row.ID > afterID {
+			out = append(out, row)
+		}
+	}
+	return out, nil
+}
+func (f *fakeServiceStore) CreateUserMessageAndJob(_ context.Context, h *ChatHistory, _ *BotJob, _ int) error {
 	if f.createErr != nil {
 		return f.createErr
 	}
 	f.created++
+	f.nextHistID++
+	if h != nil {
+		h.ID = f.nextHistID
+	}
 	return nil
 }
 
@@ -276,8 +295,12 @@ func TestSendMessagePersistsEvenIfWakeFailsAndPropagatesBusy(t *testing.T) {
 	waker := &fakeWorkerQueue{err: errors.New("redis pubsub down")}
 	sv := NewBotService(store, waker, nil)
 
-	if err := sv.SendMessage(context.Background(), 1, 7, "hello"); err != nil {
+	id, err := sv.SendMessage(context.Background(), 1, 7, "hello")
+	if err != nil {
 		t.Fatalf("任务落库后即使唤醒失败也不应报错，实际: %v", err)
+	}
+	if id != 1 {
+		t.Fatalf("期望返回落库 historyID=1，实际 %d", id)
 	}
 	if store.created != 1 {
 		t.Fatalf("期望落库 1 条任务，实际 %d", store.created)
@@ -285,14 +308,36 @@ func TestSendMessagePersistsEvenIfWakeFailsAndPropagatesBusy(t *testing.T) {
 
 	storeBusy := &fakeServiceStore{createErr: queue.ErrBusy}
 	svBusy := NewBotService(storeBusy, &fakeWorkerQueue{}, nil)
-	if err := svBusy.SendMessage(context.Background(), 1, 7, "hello"); !errors.Is(err, queue.ErrBusy) {
+	if _, err := svBusy.SendMessage(context.Background(), 1, 7, "hello"); !errors.Is(err, queue.ErrBusy) {
 		t.Fatalf("待执行任务满时应返回 queue.ErrBusy，实际: %v", err)
+	}
+}
+
+func TestHistorySincePopulatesIDAndPreservesLeadingToolResult(t *testing.T) {
+	store := &fakeServiceStore{
+		history: []ChatHistory{
+			{ID: 10, BotID: 7, Role: RoleUser, Source: SourceUser, Content: "q"},
+			{ID: 11, BotID: 7, Role: RoleTool, Source: SourceUser, Content: "tool out"},
+			{ID: 12, BotID: 7, Role: RoleAssistant, Source: SourceUser, Content: "done"},
+		},
+	}
+	sv := NewBotService(store, &fakeWorkerQueue{}, nil)
+
+	vos, err := sv.HistorySince(context.Background(), 7, 10)
+	if err != nil {
+		t.Fatalf("HistorySince failed: %v", err)
+	}
+	if len(vos) != 2 || vos[0].ID != 11 || vos[0].Type != core.EventToolResult || vos[1].ID != 12 || vos[1].Type != core.EventAnswer {
+		t.Fatalf("HistorySince 应保留紧随游标后的 tool_result 并填充 ID，实际: %+v", vos)
 	}
 }
 
 func TestPublishDropsSSEAndTriggersLeaseLostOnFencingReject(t *testing.T) {
 	bus := core.NewEventBus(nil)
-	ch, unsub := bus.Subscribe(42)
+	ch, unsub, err := bus.Subscribe(context.Background(), 42)
+	if err != nil {
+		t.Fatalf("Subscribe failed: %v", err)
+	}
 	defer unsub()
 
 	var (
@@ -334,7 +379,10 @@ func TestPublishDropsSSEAndTriggersLeaseLostOnFencingReject(t *testing.T) {
 
 func TestPublishSkipsWriteAndSSEWhenLeaseAlreadyLost(t *testing.T) {
 	bus := core.NewEventBus(nil)
-	ch, unsub := bus.Subscribe(42)
+	ch, unsub, err := bus.Subscribe(context.Background(), 42)
+	if err != nil {
+		t.Fatalf("Subscribe failed: %v", err)
+	}
 	defer unsub()
 
 	var dbCalled atomic.Bool
@@ -368,7 +416,10 @@ func TestPublishSkipsWriteAndSSEWhenLeaseAlreadyLost(t *testing.T) {
 
 func TestPublishPersistsWithFencingThenEmitsSSE(t *testing.T) {
 	bus := core.NewEventBus(nil)
-	ch, unsub := bus.Subscribe(42)
+	ch, unsub, err := bus.Subscribe(context.Background(), 42)
+	if err != nil {
+		t.Fatalf("Subscribe failed: %v", err)
+	}
 	defer unsub()
 
 	var persisted *ChatHistory
@@ -377,6 +428,7 @@ func TestPublishPersistsWithFencingThenEmitsSSE(t *testing.T) {
 		coord: &fakeCoord{nodeID: "node-new"},
 		repo: &fakeWorkerStore{
 			appendHistFn: func(ctx context.Context, jobID int64, nodeID string, epoch int64, h *ChatHistory) (bool, error) {
+				h.ID = 321
 				cp := *h
 				cp.JobID = jobID
 				cp.JobEpoch = epoch
@@ -395,12 +447,12 @@ func TestPublishPersistsWithFencingThenEmitsSSE(t *testing.T) {
 	if lost.Load() {
 		t.Fatal("正常写入不应触发 leaseLost")
 	}
-	if persisted == nil || persisted.JobID != 88 || persisted.JobEpoch != 2 || persisted.Content != "fresh answer" {
+	if persisted == nil || persisted.ID != 321 || persisted.JobID != 88 || persisted.JobEpoch != 2 || persisted.Content != "fresh answer" {
 		t.Fatalf("持久化结果不符合预期: %+v", persisted)
 	}
 	select {
 	case ev := <-ch:
-		if ev.Type != core.EventAnswer || ev.Payload != "fresh answer" {
+		if ev.ID != 321 || ev.Type != core.EventAnswer || ev.Payload != "fresh answer" {
 			t.Fatalf("SSE 事件不符合预期: %+v", ev)
 		}
 	default:

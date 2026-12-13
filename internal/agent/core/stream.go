@@ -37,6 +37,7 @@ type ChatEvent struct {
 }
 
 type ChatEventVO struct {
+	ID      int64     `json:"id,omitempty"`
 	Type    EventType `json:"type"`
 	BotID   int64     `json:"bot_id"`
 	Payload string    `json:"payload"`
@@ -72,6 +73,17 @@ func ToolResultOf(msg openai.ChatCompletionMessageParamUnion) (content, toolCall
 	return v.Content, v.ToolCallID
 }
 
+const (
+	subscriberBufferSize = 128
+	subscribeAckTimeout  = 5 * time.Second
+)
+
+type redisSub struct {
+	cancel context.CancelFunc
+	ready  chan struct{} // Receive 收到 SUBSCRIBE 确认或出错后关闭
+	err    error
+}
+
 // EventBus 负责按 botID 扇出实时聊天事件。
 // 当传入 Redis 客户端时，Publish 通过 Redis Pub/Sub 跨节点广播，
 // 本地每个 bot 仅保留一条 Redis 订阅，再分发给本机所有 SSE 连接。
@@ -80,7 +92,7 @@ type EventBus struct {
 
 	mu        sync.Mutex
 	subs      map[int64]map[chan ChatEventVO]struct{} // Bot -> 本机订阅通道集合
-	redisSubs map[int64]context.CancelFunc            // Bot -> 取消对应的 Redis 订阅协程
+	redisSubs map[int64]*redisSub                     // Bot -> 对应的 Redis 订阅状态
 }
 
 // NewEventBus 创建事件总线；rdb 为 nil 时退化为纯进程内事件总线（便于单测）。
@@ -88,7 +100,7 @@ func NewEventBus(rdb *redis.Client) *EventBus {
 	return &EventBus{
 		rdb:       rdb,
 		subs:      make(map[int64]map[chan ChatEventVO]struct{}),
-		redisSubs: make(map[int64]context.CancelFunc),
+		redisSubs: make(map[int64]*redisSub),
 	}
 }
 
@@ -96,11 +108,16 @@ func eventsChannel(botID int64) string {
 	return fmt.Sprintf("bot:events:%d", botID)
 }
 
-// Subscribe 订阅一个 bot 的事件。断线重连不补发：前端会重新拉一次 /history。
-// 每台机器只管自己连接着的SSE
-func (bus *EventBus) Subscribe(botID int64) (chan ChatEventVO, func()) {
-	// 为botId插入一个 ChatEventVO 的 channel
-	ch := make(chan ChatEventVO, 64)
+// Subscribe 订阅一个 bot 的实时事件。
+// 若配置了 Redis，会先注册本地缓冲通道并等待 Redis 返回 SUBSCRIBE 确认后再返回，
+// 保证调用方随后查库补齐历史时，期间新产生的实时事件已经安全缓存在 ch 里不会遗漏。
+// 如果不等返回ACK就查询DB，那么可能在查询数据库之后还没有建立好订阅，之后新的消息没有意识到这个新的订阅导致消息丢失
+func (bus *EventBus) Subscribe(ctx context.Context, botID int64) (chan ChatEventVO, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	ch := make(chan ChatEventVO, subscriberBufferSize)
 
 	bus.mu.Lock()
 	if bus.subs[botID] == nil {
@@ -108,34 +125,76 @@ func (bus *EventBus) Subscribe(botID int64) (chan ChatEventVO, func()) {
 	}
 	bus.subs[botID][ch] = struct{}{}
 
-	// 同一 bot 在本机有多个标签页订阅时，只建立一条 Redis 订阅
-	if bus.rdb != nil && bus.redisSubs[botID] == nil {
-		subCtx, cancelSub := context.WithCancel(context.Background())
-		bus.redisSubs[botID] = cancelSub
-		go bus.listenRedis(subCtx, botID)
+	// 同一 bot 在本机有多个标签页订阅时，只建立一条 Redis 订阅并共享就绪信号
+	var sub *redisSub
+	if bus.rdb != nil {
+		sub = bus.redisSubs[botID]
+		if sub == nil {
+			subCtx, cancelSub := context.WithCancel(context.Background())
+			sub = &redisSub{
+				cancel: cancelSub,
+				ready:  make(chan struct{}),
+			}
+			bus.redisSubs[botID] = sub
+			go bus.listenRedis(subCtx, botID, sub)
+		}
 	}
 	bus.mu.Unlock()
 
-	return ch, func() {
-		bus.mu.Lock()
-		defer bus.mu.Unlock()
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			bus.mu.Lock()
+			defer bus.mu.Unlock()
 
-		delete(bus.subs[botID], ch)
-		close(ch)
-
-		if len(bus.subs[botID]) == 0 {
-			delete(bus.subs, botID)
-			if cancelSub, ok := bus.redisSubs[botID]; ok {
-				cancelSub()
-				delete(bus.redisSubs, botID)
+			if m := bus.subs[botID]; m != nil {
+				delete(m, ch)
+				if len(m) == 0 {
+					delete(bus.subs, botID)
+					if cur := bus.redisSubs[botID]; cur != nil {
+						cur.cancel()
+						delete(bus.redisSubs, botID)
+					}
+				}
 			}
+			close(ch)
+		})
+	}
+
+	if sub != nil {
+		select {
+		case <-sub.ready:
+			if sub.err != nil {
+				unsub()
+				return nil, nil, sub.err
+			}
+		case <-ctx.Done():
+			unsub()
+			return nil, nil, ctx.Err()
 		}
 	}
+
+	return ch, unsub, nil
 }
 
-func (bus *EventBus) listenRedis(ctx context.Context, botID int64) {
+func (bus *EventBus) listenRedis(ctx context.Context, botID int64, sub *redisSub) {
+	defer sub.cancel()
+
 	pubsub := bus.rdb.Subscribe(ctx, eventsChannel(botID))
 	defer pubsub.Close()
+
+	ackCtx, cancelAck := context.WithTimeout(ctx, subscribeAckTimeout)
+	err := waitSubscribeAck(ackCtx, pubsub, func(msg *redis.Message) {
+		bus.handleRedisMessage(botID, msg)
+	})
+	cancelAck()
+	if err != nil {
+		sub.err = err
+		bus.clearRedisSub(botID, sub)
+		close(sub.ready)
+		return
+	}
+	close(sub.ready)
 
 	ch := pubsub.Channel()
 	for {
@@ -144,16 +203,48 @@ func (bus *EventBus) listenRedis(ctx context.Context, botID int64) {
 			return
 		case msg, ok := <-ch:
 			if !ok {
+				bus.clearRedisSub(botID, sub)
 				return
 			}
-			var ev ChatEventVO
-			if err := json.Unmarshal([]byte(msg.Payload), &ev); err != nil {
-				slog.Warn("解析跨节点 SSE 事件失败", "botID", botID, "err", err)
-				continue
-			}
-			bus.dispatchLocal(botID, ev)
+			bus.handleRedisMessage(botID, msg)
 		}
 	}
+}
+
+func waitSubscribeAck(ctx context.Context, pubsub *redis.PubSub, onMessage func(*redis.Message)) error {
+	for {
+		msg, err := pubsub.Receive(ctx)
+		if err != nil {
+			return err
+		}
+		switch v := msg.(type) {
+		case *redis.Subscription:
+			if v.Kind == "subscribe" {
+				return nil
+			}
+		case *redis.Message:
+			if onMessage != nil {
+				onMessage(v)
+			}
+		}
+	}
+}
+
+func (bus *EventBus) handleRedisMessage(botID int64, msg *redis.Message) {
+	var ev ChatEventVO
+	if err := json.Unmarshal([]byte(msg.Payload), &ev); err != nil {
+		slog.Warn("解析跨节点 SSE 事件失败", "botID", botID, "err", err)
+		return
+	}
+	bus.dispatchLocal(botID, ev)
+}
+
+func (bus *EventBus) clearRedisSub(botID int64, sub *redisSub) {
+	bus.mu.Lock()
+	if bus.redisSubs[botID] == sub {
+		delete(bus.redisSubs, botID)
+	}
+	bus.mu.Unlock()
 }
 
 func (bus *EventBus) Publish(botID int64, ev ChatEventVO) {

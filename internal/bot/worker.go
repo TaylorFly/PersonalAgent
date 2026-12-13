@@ -313,7 +313,18 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 			return err
 		}
 		if inserted {
-			w.emitBus(core.ChatEventVO{Type: core.EventUser, BotID: job.BotID, Source: job.Source, Payload: displayPayload(core.ChatEvent{Type: core.EventUser, Answer: job.Content, BotID: job.BotID}), At: time.Now()})
+			at := row.CreatedAt
+			if at.IsZero() {
+				at = time.Now()
+			}
+			w.emitBus(core.ChatEventVO{
+				ID:      row.ID,
+				Type:    core.EventUser,
+				BotID:   job.BotID,
+				Source:  job.Source,
+				Payload: displayPayload(core.ChatEvent{Type: core.EventUser, Answer: job.Content, BotID: job.BotID}),
+				At:      at,
+			})
 		}
 	}
 
@@ -403,12 +414,17 @@ func (w *Worker) publish(ctx context.Context, job *BotJob, ev core.ChatEvent, le
 		return
 	}
 
-	vo := core.ChatEventVO{Type: ev.Type, BotID: ev.BotID, Payload: displayPayload(ev), At: time.Now()}
-
 	botID := ev.BotID
 	chatHistory := ChatHistory{BotID: botID, Source: SourceUser}
 	if job != nil && job.Source != "" {
 		chatHistory.Source = job.Source
+	}
+	vo := core.ChatEventVO{
+		Type:    ev.Type,
+		BotID:   ev.BotID,
+		Source:  chatHistory.Source,
+		Payload: displayPayload(ev),
+		At:      time.Now(),
 	}
 
 	// EventError不需要写DB
@@ -464,6 +480,11 @@ func (w *Worker) publish(ctx context.Context, job *BotJob, ev core.ChatEvent, le
 			}
 		} else if !inserted {
 			return
+		} else {
+			vo.ID = chatHistory.ID
+			if !chatHistory.CreatedAt.IsZero() {
+				vo.At = chatHistory.CreatedAt
+			}
 		}
 	}
 

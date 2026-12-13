@@ -74,13 +74,24 @@ async function sendMessage(botId, prompt) {
 
 // 订阅一个 bot 的事件流。只订阅、不触发 agent，所以可以一直连着：
 // 定时任务、别的标签页发的消息，都会从这里推过来。
-// 断线期间的事件不补发：重连后由调用方重新拉 /history。
-async function stream(botId, onEvent, signal) {
-  const url = `/api/bot/${botId}/stream`
+// 传入 afterId（或由服务端按 Last-Event-ID 解析）时，服务端先订阅再查库补齐并按 ID 去重，
+// 保证先 Send 再 Stream 或断线重连都不会丢消息。
+async function stream(botId, onEvent, signal, { afterId } = {}) {
+  const params = new URLSearchParams()
+  if (afterId !== undefined && afterId !== null) {
+    params.set('after_id', String(afterId))
+  }
+  const query = params.toString()
+  const url = `/api/bot/${botId}/stream${query ? `?${query}` : ''}`
+  const headers = { Authorization: `Bearer ${auth.token()}` }
+  if (afterId !== undefined && afterId !== null) {
+    headers['Last-Event-ID'] = String(afterId)
+  }
+
   let res
   try {
     res = await fetch(url, {
-      headers: { Authorization: `Bearer ${auth.token()}` },
+      headers,
       signal,
     })
   } catch (err) {
@@ -104,12 +115,22 @@ async function stream(botId, onEvent, signal) {
     while ((cut = buf.indexOf('\n\n')) !== -1) {
       const block = buf.slice(0, cut)
       buf = buf.slice(cut + 2)
-      // 事件名固定是 resp，真正的类型在 JSON 里（type/payload）
+      // 事件名固定是 resp，真正的类型在 JSON 里（id/type/payload）
       let data = ''
-      for (const line of block.split('\n')) {
-        if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5)
+      let eventId = ''
+      for (const rawLine of block.split('\n')) {
+        const line = rawLine.replace(/\r$/, '')
+        if (line.startsWith('id:')) eventId = line.slice(3).trim()
+        else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5)
       }
-      if (data.trim()) onEvent(JSON.parse(data))
+      if (data.trim()) {
+        const ev = JSON.parse(data)
+        if (!ev.id && eventId) {
+          const parsedId = Number(eventId)
+          if (Number.isFinite(parsedId) && parsedId > 0) ev.id = parsedId
+        }
+        onEvent(ev)
+      }
     }
   }
 }

@@ -18,6 +18,7 @@ type botStore interface {
 	RemoveBot(ctx context.Context, botID, userID int64) error
 	CreateUserMessageAndJob(ctx context.Context, history *ChatHistory, job *BotJob, maxPending int) error
 	ListHistory(ctx context.Context, botID int64, limit int) ([]ChatHistory, error)
+	ListHistorySince(ctx context.Context, botID, afterID int64) ([]ChatHistory, error)
 }
 
 type botWaker interface {
@@ -71,25 +72,25 @@ func (sv *BotService) RemoveBot(ctx context.Context, userID, botID int64) error 
 }
 
 // SendMessage 在同一事务内保存用户消息与待执行任务，随后异步唤醒归属节点。
-// 即使唤醒信号发送失败，任务也已持久化在数据库，兜底扫库会自动恢复执行。
-func (sv *BotService) SendMessage(ctx context.Context, userID, botID int64, prompt string) error {
+// 返回落库后的 chat_history.id；即使唤醒信号发送失败，任务也已持久化在数据库，兜底扫库会自动恢复执行。
+func (sv *BotService) SendMessage(ctx context.Context, userID, botID int64, prompt string) (int64, error) {
 	slog.Info("收到用户消息", "content", prompt, "botID", botID, "userID", userID)
 	row := ChatHistory{BotID: botID, Role: RoleUser, Source: SourceUser, Content: prompt}
 	job := BotJob{BotID: botID, UserID: userID, Source: SourceUser, Content: prompt, Status: JobStatusPending}
 	if err := sv.repo.CreateUserMessageAndJob(ctx, &row, &job, maxPendingJobsPerBot); err != nil {
 		if errors.Is(err, queue.ErrBusy) {
-			return err
+			return 0, err
 		}
 		slog.Error("保存用户消息与任务失败", "botID", botID, "userID", userID, "err", err)
-		return ErrAppendChatHistory
+		return 0, ErrAppendChatHistory
 	}
 
 	if err := sv.waker.Wake(ctx, botID); err != nil {
 		slog.Warn("发送 bot 唤醒信号失败，等待兜底扫库恢复", "botID", botID, "userID", userID, "jobID", job.ID, "err", err)
-		return nil
+		return row.ID, nil
 	}
 	slog.Info("用户任务已落库并唤醒节点", "botID", botID, "userID", userID, "historyID", row.ID, "jobID", job.ID)
-	return nil
+	return row.ID, nil
 }
 
 // Stop 通过集群广播停止指令，使实际运行该 bot 的节点中断当前任务。
@@ -108,7 +109,20 @@ func (sv *BotService) History(ctx context.Context, userID, botID int64, limit in
 	for len(rows) > 0 && rows[0].Role == RoleTool {
 		rows = rows[1:]
 	}
+	return rowsToVOs(botID, rows)
+}
 
+// HistorySince 返回 id > afterID 的有序事件列表，供 /stream 补齐断线或先 Send 后 Stream 期间已落库的事件。
+func (sv *BotService) HistorySince(ctx context.Context, botID, afterID int64) ([]core.ChatEventVO, error) {
+	rows, err := sv.repo.ListHistorySince(ctx, botID, afterID)
+	if err != nil {
+		slog.Error("按游标加载对话历史失败", "botID", botID, "afterID", afterID, "err", err)
+		return nil, err
+	}
+	return rowsToVOs(botID, rows)
+}
+
+func rowsToVOs(botID int64, rows []ChatHistory) ([]core.ChatEventVO, error) {
 	vos := make([]core.ChatEventVO, 0, len(rows))
 	for _, row := range rows {
 		vo, err := rowToVO(row)
@@ -117,6 +131,7 @@ func (sv *BotService) History(ctx context.Context, userID, botID int64, limit in
 			return nil, err
 		}
 		if vo != nil {
+			vo.ID = row.ID
 			vo.BotID = botID
 			vo.Source = row.Source
 			vo.At = row.CreatedAt
