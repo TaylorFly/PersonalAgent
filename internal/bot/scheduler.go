@@ -13,8 +13,7 @@ const tickEvery = 30 * time.Second
 
 type schedulerStore interface {
 	DueTasks(ctx context.Context, now time.Time, limit int) ([]BotTask, error)
-	AdvanceTask(ctx context.Context, taskID int64, expect, next time.Time, enabled bool) (bool, error)
-	CreateJob(ctx context.Context, job *BotJob, maxPending int) error
+	AdvanceTaskAndCreateJob(ctx context.Context, task BotTask, next time.Time, enabled bool, maxPending int) (*BotJob, error)
 }
 
 // Scheduler 每隔半分钟扫一次 bot_tasks，到点的任务推进 next_run_at 后落库 bot_jobs 并唤醒节点。
@@ -73,23 +72,16 @@ func (s *Scheduler) Tick(ctx context.Context) {
 			next, enabled = spec.Next(now), true
 		}
 
-		// 抢锁失败说明别的 tick/别的进程已经处理了这条
-		ok, err := s.repo.AdvanceTask(ctx, task.ID, task.NextRunAt, next, enabled)
+		job, err := s.repo.AdvanceTaskAndCreateJob(ctx, task, next, enabled, maxPendingJobsPerBot)
 		if err != nil {
-			slog.Error("推进定时任务失败", "taskID", task.ID, "botID", task.BotID, "err", err)
+			slog.Error("定时任务入队失败，下次扫描重试", "taskID", task.ID, "botID", task.BotID, "err", err)
 			continue
 		}
-		if !ok {
+		if job == nil {
 			slog.Debug("定时任务已被其他调度器处理，跳过", "taskID", task.ID, "botID", task.BotID)
 			continue
 		}
 
-		job := BotJob{BotID: task.BotID, UserID: task.UserID, Source: SourceCron, Content: task.Prompt, Status: JobStatusPending}
-		if err := s.repo.CreateJob(ctx, &job, maxPendingJobsPerBot); err != nil {
-			// 待执行队列满或写库失败，本次跳过等下一个周期
-			slog.Error("定时任务持久化失败，本次跳过", "taskID", task.ID, "botID", task.BotID, "err", err)
-			continue
-		}
 		if err := s.waker.Wake(ctx, task.BotID); err != nil {
 			slog.Warn("定时任务唤醒节点失败，等待兜底扫库恢复", "taskID", task.ID, "jobID", job.ID, "botID", task.BotID, "err", err)
 		} else {

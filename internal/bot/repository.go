@@ -215,38 +215,31 @@ func (repo *BotRepository) DueTasks(ctx context.Context, now time.Time, limit in
 	return tasks, err
 }
 
-// AdvanceTask 用 next_run_at 做乐观锁：只有"我看到的那次"还没被别人推进时才成功。
-// 一次性提醒（cron 为空）跑完把 enabled 置 0，永久任务则推进到下一次。
-// 返回值 ok=false 表示这一拍交给别人跑，本次跳过。
-func (repo *BotRepository) AdvanceTask(ctx context.Context, taskID int64, expect, next time.Time, enabled bool) (bool, error) {
-	res := repo.db.WithContext(ctx).Model(&BotTask{}).
-		Where("id = ? and next_run_at = ?", taskID, expect).
-		Updates(map[string]any{"next_run_at": next, "enabled": enabled})
-	if res.Error != nil {
-		return false, res.Error
+// AdvanceTaskAndCreateJob 在同一事务中推进定时任务并入队。CAS 未命中时返回 nil, nil。
+func (repo *BotRepository) AdvanceTaskAndCreateJob(ctx context.Context, task BotTask, next time.Time, enabled bool, maxPending int) (*BotJob, error) {
+	var job *BotJob
+	err := repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&BotTask{}).
+			Where("id = ? and next_run_at = ?", task.ID, task.NextRunAt).
+			Updates(map[string]any{"next_run_at": next, "enabled": enabled})
+		if res.Error != nil || res.RowsAffected == 0 {
+			return res.Error
+		}
+
+		job = &BotJob{BotID: task.BotID, UserID: task.UserID, Source: SourceCron, Content: task.Prompt}
+		return createJob(tx, job, maxPending)
+	})
+	if err != nil {
+		return nil, err
 	}
-	return res.RowsAffected == 1, nil
+	return job, nil
 }
 
 // CreateUserMessageAndJob 在同一事务内写入用户聊天记录与待执行任务。
 // 若该 bot 的待执行任务数已达到 maxPending 上限，返回 queue.ErrBusy。
 func (repo *BotRepository) CreateUserMessageAndJob(ctx context.Context, history *ChatHistory, job *BotJob, maxPending int) error {
 	return repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if maxPending > 0 {
-			var pending int64
-			if err := tx.Model(&BotJob{}).
-				Where("bot_id = ? AND status = ?", job.BotID, JobStatusPending).
-				Count(&pending).Error; err != nil {
-				return err
-			}
-			if pending >= int64(maxPending) {
-				return queue.ErrBusy
-			}
-		}
-		if job.Status == "" {
-			job.Status = JobStatusPending
-		}
-		if err := tx.Create(job).Error; err != nil {
+		if err := createJob(tx, job, maxPending); err != nil {
 			return err
 		}
 		history.JobID = job.ID
@@ -255,25 +248,22 @@ func (repo *BotRepository) CreateUserMessageAndJob(ctx context.Context, history 
 	})
 }
 
-// CreateJob 持久化一条待执行任务（如定时提醒触发）。
-func (repo *BotRepository) CreateJob(ctx context.Context, job *BotJob, maxPending int) error {
-	return repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if maxPending > 0 {
-			var pending int64
-			if err := tx.Model(&BotJob{}).
-				Where("bot_id = ? AND status = ?", job.BotID, JobStatusPending).
-				Count(&pending).Error; err != nil {
-				return err
-			}
-			if pending >= int64(maxPending) {
-				return queue.ErrBusy
-			}
+func createJob(tx *gorm.DB, job *BotJob, maxPending int) error {
+	if maxPending > 0 {
+		var pending int64
+		if err := tx.Model(&BotJob{}).
+			Where("bot_id = ? AND status = ?", job.BotID, JobStatusPending).
+			Count(&pending).Error; err != nil {
+			return err
 		}
-		if job.Status == "" {
-			job.Status = JobStatusPending
+		if pending >= int64(maxPending) {
+			return queue.ErrBusy
 		}
-		return tx.Create(job).Error
-	})
+	}
+	if job.Status == "" {
+		job.Status = JobStatusPending
+	}
+	return tx.Create(job).Error
 }
 
 // ClaimNextJob 在单 bot 行级互斥锁保护下抢占下一条可执行任务：

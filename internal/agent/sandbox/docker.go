@@ -149,9 +149,9 @@ func (d *Docker) run(parentCtx context.Context, command string, stdin []byte, ti
 	cmdCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
-	// 用容器内的 timeout 终止子命令，避免外层超时后容器内进程残留
-	script := fmt.Sprintf("timeout -k 2s %d bash -lc %s", int(timeout.Seconds()), Quote(command))
-	cmd := exec.CommandContext(cmdCtx, "docker", "exec", "-i", "-w", Workspace, d.name, "sh", "-c", script)
+	// 保留容器内的超时保护，避免宿主服务异常退出后命令无限运行。
+	cmd := exec.CommandContext(cmdCtx, "docker", "exec", "-i", "-w", Workspace, d.name,
+		"timeout", "-k", "2s", fmt.Sprintf("%.9f", timeout.Seconds()), "bash", "-lc", command)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -166,18 +166,22 @@ func (d *Docker) run(parentCtx context.Context, command string, stdin []byte, ti
 	res := Result{Stdout: outW.String(), Stderr: errW.String(), Duration: time.Since(start)}
 
 	var exitErr *exec.ExitError
-	switch {
-	case parentCtx.Err() != nil:
-		return res, parentCtx.Err()
-	case err == nil:
-		return res, nil
-	case errors.As(err, &exitErr):
+	if errors.As(err, &exitErr) {
 		res.ExitCode = exitErr.ExitCode()
 		res.TimedOut = res.ExitCode == 124 || errors.Is(cmdCtx.Err(), context.DeadlineExceeded) // GNU timeout 超时固定返回 124
-		return res, nil
-	default:
-		return res, err
+		err = nil
 	}
+
+	// 取消只会杀掉本机 Docker CLI，持锁重启容器以终止仍在写文件的进程。
+	if cmd.Process != nil && (cmdCtx.Err() != nil || res.TimedOut) {
+		restartCtx, cancelRestart := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelRestart()
+		_ = exec.CommandContext(restartCtx, "docker", "restart", "-t", "0", d.name).Run()
+	}
+	if parentCtx.Err() != nil {
+		return res, parentCtx.Err()
+	}
+	return res, err
 }
 
 // Close 强制删除容器。
