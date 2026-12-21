@@ -1,31 +1,52 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"gin-learn/internal/agent/tools"
 
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/openai/openai-go/v3"
 )
 
-const defaultRetryInterval = 30 * time.Second
+const (
+	defaultCallTimeout   = 60 * time.Second
+	defaultInitTimeout   = 15 * time.Second
+	defaultRetryInterval = 30 * time.Second
+)
+
+// ServerConfig 描述单个远程 Streamable HTTP MCP 服务的接入配置。
+type ServerConfig struct {
+	Name    string
+	Type    string
+	URL     string
+	Headers map[string]string
+	Timeout time.Duration
+	Enabled bool
+}
 
 type managedServer struct {
-	client *Client
+	cfg        ServerConfig
+	httpClient *http.Client
 
+	connMu      sync.Mutex // 串行化建连/重连，正常工具调用不持有此锁
 	mu          sync.RWMutex
-	tools       []Tool
-	loaded      bool
+	session     *sdkmcp.ClientSession
+	tools       []*sdkmcp.Tool
 	lastAttempt time.Time
 }
 
-// Manager 统一管理多个远程 MCP Server 的生命周期、工具缓存与向 tools.Registry 的挂载。
+// Manager 基于官方 Go MCP SDK 统一管理多个远程 Streamable HTTP MCP 服务。
 type Manager struct {
 	servers       []*managedServer
 	retryInterval time.Duration
@@ -33,26 +54,31 @@ type Manager struct {
 
 // NewManager 按配置构建 MCP 管理器；配置非法或未启用的条目会跳过并记录告警，不阻断服务启动。
 func NewManager(configs []ServerConfig, httpClient *http.Client) *Manager {
-	m := &Manager{
-		retryInterval: defaultRetryInterval,
-	}
+	m := &Manager{retryInterval: defaultRetryInterval}
 	for _, cfg := range configs {
 		if !cfg.Enabled {
-			slog.Info("跳过已禁用的 MCP 服务", "server", cfg.Name)
 			continue
 		}
-		client, err := NewClient(cfg, httpClient)
-		if err != nil {
-			slog.Warn("初始化 MCP 客户端配置失败，已跳过", "server", cfg.Name, "err", err)
+		cfg.Name = strings.TrimSpace(cfg.Name)
+		cfg.URL = strings.TrimSpace(cfg.URL)
+		if cfg.Name == "" || cfg.URL == "" {
+			slog.Warn("MCP 服务配置缺少名称或 url，已跳过", "server", cfg.Name)
 			continue
 		}
-		m.servers = append(m.servers, &managedServer{client: client})
+		if cfg.Timeout <= 0 {
+			cfg.Timeout = defaultCallTimeout
+		}
+		cfg.Headers = maps.Clone(cfg.Headers)
+
+		m.servers = append(m.servers, &managedServer{
+			cfg:        cfg,
+			httpClient: clientWithHeaders(httpClient, cfg.Headers),
+		})
 	}
 	return m
 }
 
-// Start 启动时预热所有已配置的 MCP 服务并拉取工具列表。
-// 单个服务暂时不可达时仅记告警，不返回致命错误，后续对话会按退避间隔懒重试。
+// Start 启动时并发连接所有已配置的 MCP 服务并拉取工具列表；单个服务失败仅记告警。
 func (m *Manager) Start(ctx context.Context) {
 	if m == nil || len(m.servers) == 0 {
 		return
@@ -60,100 +86,270 @@ func (m *Manager) Start(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, srv := range m.servers {
 		wg.Go(func() {
-			if err := m.refreshServer(ctx, srv); err != nil {
-				slog.Warn("启动预热 MCP 服务失败，后续对话将自动重试", "server", srv.client.Name(), "err", err)
+			if err := srv.connect(ctx); err != nil {
+				slog.Warn("启动预热 MCP 服务失败，后续对话将自动重试", "server", srv.cfg.Name, "err", err)
 				return
 			}
-			srv.mu.RLock()
-			count := len(srv.tools)
-			srv.mu.RUnlock()
-			slog.Info("MCP 服务已连接", "server", srv.client.Name(), "tools", count)
+			slog.Info("MCP 服务已连接", "server", srv.cfg.Name, "tools", len(srv.cachedTools()))
 		})
 	}
 	wg.Wait()
 }
 
 // RegisterTools 把所有可用 MCP 服务的工具挂载到本轮对话的 tools.Registry 上。
-// 如果某个工具名与已有内置工具冲突，自动加 "<server>__" 前缀避免覆盖。
+// 工具名若与已有工具冲突，自动加 "<server>__" 前缀避免覆盖。
 func (m *Manager) RegisterTools(ctx context.Context, reg *tools.Registry) {
 	if m == nil || reg == nil || len(m.servers) == 0 {
 		return
 	}
 	for _, srv := range m.servers {
-		list := m.getOrLazyLoadTools(ctx, srv)
-		for _, tool := range list {
+		for _, tool := range m.toolsFor(ctx, srv) {
 			name := tool.Name
 			if name == "" {
 				continue
 			}
 			if reg.Has(name) {
-				prefixed := srv.client.Name() + "__" + name
+				prefixed := srv.cfg.Name + "__" + name
 				if reg.Has(prefixed) {
-					slog.Warn("MCP 工具名冲突且前缀名仍冲突，已跳过", "server", srv.client.Name(), "tool", name)
 					continue
 				}
-				slog.Warn("MCP 工具名与已有工具冲突，已自动添加服务前缀", "server", srv.client.Name(), "tool", name, "registeredAs", prefixed)
+				slog.Warn("MCP 工具名与已有工具冲突，已自动添加服务前缀", "server", srv.cfg.Name, "tool", name, "registeredAs", prefixed)
 				name = prefixed
 			}
 
 			remoteName := tool.Name
-			client := srv.client
-			reg.AddRaw(name, tool.Description, openai.FunctionParameters(tool.InputSchema), func(callCtx context.Context, args json.RawMessage) (string, error) {
-				return client.CallTool(callCtx, remoteName, args)
+			schema, _ := tool.InputSchema.(map[string]any)
+			reg.AddRaw(name, tool.Description, openai.FunctionParameters(schema), func(callCtx context.Context, args json.RawMessage) (string, error) {
+				return srv.callTool(callCtx, remoteName, args)
 			})
 		}
 	}
 }
 
-// Close 优雅关闭所有 MCP 会话。
-func (m *Manager) Close(ctx context.Context) error {
+// Close 关闭所有已建立的 MCP 会话。
+func (m *Manager) Close(_ context.Context) error {
 	if m == nil || len(m.servers) == 0 {
 		return nil
 	}
 	var errs []error
 	for _, srv := range m.servers {
-		if err := srv.client.Close(ctx); err != nil {
+		if err := srv.closeSession(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (m *Manager) getOrLazyLoadTools(ctx context.Context, srv *managedServer) []Tool {
+func (m *Manager) toolsFor(ctx context.Context, srv *managedServer) []*sdkmcp.Tool {
 	srv.mu.RLock()
-	loaded := srv.loaded
+	hasSession := srv.session != nil
 	list := srv.tools
 	lastAttempt := srv.lastAttempt
 	srv.mu.RUnlock()
 
-	if loaded {
+	if hasSession {
 		return list
 	}
 	if !lastAttempt.IsZero() && time.Since(lastAttempt) < m.retryInterval {
 		return nil
 	}
-	if err := m.refreshServer(ctx, srv); err != nil {
-		slog.Warn("懒加载 MCP 工具列表失败", "server", srv.client.Name(), "err", err)
+	if err := srv.connect(ctx); err != nil {
+		slog.Warn("懒加载 MCP 工具列表失败", "server", srv.cfg.Name, "err", err)
 		return nil
 	}
-	srv.mu.RLock()
-	defer srv.mu.RUnlock()
-	return srv.tools
+	return srv.cachedTools()
 }
 
-func (m *Manager) refreshServer(ctx context.Context, srv *managedServer) error {
-	srv.mu.Lock()
-	srv.lastAttempt = time.Now()
-	srv.mu.Unlock()
+func (s *managedServer) cachedTools() []*sdkmcp.Tool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.tools
+}
 
-	list, err := srv.client.ListTools(ctx)
+func (s *managedServer) connect(ctx context.Context) error {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+
+	s.mu.Lock()
+	s.lastAttempt = time.Now()
+	old := s.session
+	s.mu.Unlock()
+
+	initCtx, cancel := withTimeout(ctx, defaultInitTimeout)
+	defer cancel()
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "gin-learn", Version: "0.1.0"}, nil)
+	session, err := client.Connect(initCtx, &sdkmcp.StreamableClientTransport{
+		Endpoint:             s.cfg.URL,
+		HTTPClient:           s.httpClient,
+		DisableStandaloneSSE: true,
+	}, nil)
 	if err != nil {
 		return err
 	}
 
-	srv.mu.Lock()
-	srv.tools = list
-	srv.loaded = true
-	srv.mu.Unlock()
+	var list []*sdkmcp.Tool
+	for tool, err := range session.Tools(initCtx, nil) {
+		if err != nil {
+			_ = session.Close()
+			return err
+		}
+		list = append(list, tool)
+	}
+
+	s.mu.Lock()
+	s.session = session
+	s.tools = list
+	s.mu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
+	}
 	return nil
+}
+
+func (s *managedServer) callTool(ctx context.Context, toolName string, rawArgs json.RawMessage) (string, error) {
+	args, err := parseArgs(rawArgs)
+	if err != nil {
+		return "", fmt.Errorf("工具 %s 参数 JSON 不合法: %w", toolName, err)
+	}
+
+	callCtx, cancel := withTimeout(ctx, s.cfg.Timeout)
+	defer cancel()
+
+	session := s.currentSession()
+	if session == nil {
+		if err := s.connect(callCtx); err != nil {
+			return "", fmt.Errorf("连接 MCP(%s) 失败: %w", s.cfg.Name, err)
+		}
+		session = s.currentSession()
+	}
+
+	res, err := session.CallTool(callCtx, &sdkmcp.CallToolParams{Name: toolName, Arguments: args})
+	if err != nil && callCtx.Err() == nil {
+		// 会话可能因远端重启或超时失效，尝试重连一次
+		if reconnErr := s.connect(callCtx); reconnErr == nil {
+			res, err = s.currentSession().CallTool(callCtx, &sdkmcp.CallToolParams{Name: toolName, Arguments: args})
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("调用 MCP 工具 %s 失败: %w", toolName, err)
+	}
+
+	text := formatResult(res)
+	if res.IsError {
+		if text == "" {
+			text = "远端工具返回错误"
+		}
+		return "", errors.New(text)
+	}
+	return text, nil
+}
+
+func (s *managedServer) currentSession() *sdkmcp.ClientSession {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.session
+}
+
+func (s *managedServer) closeSession() error {
+	s.mu.Lock()
+	session := s.session
+	s.session = nil
+	s.mu.Unlock()
+	if session == nil {
+		return nil
+	}
+	return session.Close()
+}
+
+func parseArgs(raw json.RawMessage) (any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return map[string]any{}, nil
+	}
+	var parsed any
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return nil, err
+	}
+	if parsed == nil {
+		return map[string]any{}, nil
+	}
+	return parsed, nil
+}
+
+func formatResult(res *sdkmcp.CallToolResult) string {
+	var parts []string
+	for _, c := range res.Content {
+		switch v := c.(type) {
+		case *sdkmcp.TextContent:
+			if t := strings.TrimSpace(v.Text); t != "" {
+				parts = append(parts, t)
+			}
+		case *sdkmcp.EmbeddedResource:
+			if v.Resource != nil {
+				if t := strings.TrimSpace(v.Resource.Text); t != "" {
+					parts = append(parts, t)
+				} else if v.Resource.URI != "" {
+					parts = append(parts, fmt.Sprintf("[resource: %s]", v.Resource.URI))
+				}
+			}
+		case *sdkmcp.ImageContent:
+			parts = append(parts, fmt.Sprintf("[image: %s]", v.MIMEType))
+		case *sdkmcp.AudioContent:
+			parts = append(parts, fmt.Sprintf("[audio: %s]", v.MIMEType))
+		default:
+			if b, err := json.Marshal(c); err == nil {
+				parts = append(parts, string(b))
+			}
+		}
+	}
+	if len(parts) == 0 && res.StructuredContent != nil {
+		if b, err := json.Marshal(res.StructuredContent); err == nil {
+			return string(b)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+type headerTransport struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	for k, v := range t.headers {
+		clone.Header.Set(k, v)
+	}
+	return t.base.RoundTrip(clone)
+}
+
+func clientWithHeaders(base *http.Client, headers map[string]string) *http.Client {
+	if len(headers) == 0 {
+		if base != nil {
+			return base
+		}
+		return &http.Client{}
+	}
+	var copied http.Client
+	if base != nil {
+		copied = *base
+	}
+	rt := copied.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	copied.Transport = &headerTransport{base: rt, headers: headers}
+	return &copied
+}
+
+func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return ctx, func() {}
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= d {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
 }
