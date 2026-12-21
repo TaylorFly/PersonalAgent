@@ -53,6 +53,10 @@ type workerQueue interface {
 	Run(ctx context.Context, concurrency int, idleTimeout time.Duration, drain func(context.Context, int64) bool, onIdle func(botID int64)) error
 }
 
+type toolRegistrar interface {
+	RegisterTools(ctx context.Context, reg *tools.Registry)
+}
+
 // Worker 负责唤醒消费、数据库任务抢占与租约续约、兜底扫库恢复、沙箱获取与休眠以及 Agent 执行。
 type Worker struct {
 	repo        workerStore
@@ -61,6 +65,7 @@ type Worker struct {
 	queue       workerQueue
 	sandboxes   *sandbox.Manager
 	coord       botCoordinator
+	extraTools  toolRegistrar
 	concurrency int
 	idleTimeout time.Duration
 
@@ -80,6 +85,7 @@ func NewWorker(
 	dispatcher *queue.Dispatcher,
 	sandboxes *sandbox.Manager,
 	coord botCoordinator,
+	extraTools toolRegistrar,
 	concurrency int,
 	idleTimeout time.Duration,
 ) *Worker {
@@ -90,6 +96,7 @@ func NewWorker(
 		queue:              dispatcher,
 		sandboxes:          sandboxes,
 		coord:              coord,
+		extraTools:         extraTools,
 		concurrency:        concurrency,
 		idleTimeout:        idleTimeout,
 		leaseTTL:           defaultJobLeaseTTL,
@@ -346,6 +353,9 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 
 	reg := tools.NewSandboxRegistry(box)
 	registerRemind(w.repo, job.BotID, reg)
+	if w.extraTools != nil {
+		w.extraTools.RegisterTools(ctx, reg)
+	}
 
 	runErr := w.agent.Run(ctx, agent.RunSpec{
 		BotID:    job.BotID,

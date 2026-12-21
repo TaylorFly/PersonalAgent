@@ -1,5 +1,5 @@
 run:
-	go run ./cmd/main.go
+	set -a && source .env && set +a && go run ./cmd/main.go
 
 clean:
 	rm -rf bin

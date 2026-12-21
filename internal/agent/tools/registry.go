@@ -49,6 +49,27 @@ func (r *Registry) Add[T any](name, desc string, fn func(ctx context.Context, in
 	return r
 }
 
+// AddRaw 注册一个运行时动态定义 schema 的工具（如 MCP 远端工具）。
+// 参数直接以原始 JSON 传给 fn，schema 会补齐 OpenAI 所需的基础字段并清理 $schema。
+func (r *Registry) AddRaw(name, desc string, params openai.FunctionParameters, fn func(ctx context.Context, args json.RawMessage) (string, error)) *Registry {
+	if r.fns == nil {
+		r.fns = map[string]func(ctx context.Context, args json.RawMessage) (string, error){}
+	}
+	r.defs = append(r.defs, openai.ChatCompletionFunctionTool(openai.FunctionDefinitionParam{
+		Name:        name,
+		Description: openai.String(desc),
+		Parameters:  normalizeParameters(params),
+	}))
+	r.fns[name] = fn
+	return r
+}
+
+// Has 判断指定工具名是否已注册，用于挂载外部工具时避免命名冲突。
+func (r *Registry) Has(name string) bool {
+	_, ok := r.fns[name]
+	return ok
+}
+
 // ToolDefinitions 直接填到 ChatCompletionNewParams.Tools。
 func (r *Registry) ToolDefinitions() []openai.ChatCompletionToolUnionParam { return r.defs }
 
@@ -59,6 +80,25 @@ func (r *Registry) Run(ctx context.Context, name string, args json.RawMessage) (
 		return "", fmt.Errorf("未知工具 %q", name)
 	}
 	return fn(ctx, args)
+}
+
+func normalizeParameters(params openai.FunctionParameters) openai.FunctionParameters {
+	normalized := make(map[string]any, len(params)+2)
+	for k, v := range params {
+		if k == "$schema" {
+			continue
+		}
+		normalized[k] = v
+	}
+	if _, ok := normalized["type"]; !ok {
+		normalized["type"] = "object"
+	}
+	if t, _ := normalized["type"].(string); t == "object" {
+		if _, ok := normalized["properties"]; !ok {
+			normalized["properties"] = map[string]any{}
+		}
+	}
+	return openai.FunctionParameters(normalized)
 }
 
 // SchemaOf 从 struct 生成 JSON Schema（strict 模式需要的那份）。
