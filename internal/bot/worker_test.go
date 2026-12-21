@@ -68,6 +68,17 @@ func (f *fakeWorkerStore) ListActionableBotIDs(ctx context.Context, now, stalePe
 	}
 	return nil, nil
 }
+func (f *fakeWorkerStore) UpsertUserSoul(context.Context, int64, string) error { return nil }
+func (f *fakeWorkerStore) ListUserMemories(context.Context, int64) ([]UserMemory, error) {
+	return nil, nil
+}
+func (f *fakeWorkerStore) CreateUserMemory(context.Context, *UserMemory) error { return nil }
+func (f *fakeWorkerStore) UpdateUserMemory(context.Context, int64, int64, string) (bool, error) {
+	return false, nil
+}
+func (f *fakeWorkerStore) DeleteUserMemory(context.Context, int64, int64) (bool, error) {
+	return false, nil
+}
 
 type fakeCoord struct {
 	nodeID  string

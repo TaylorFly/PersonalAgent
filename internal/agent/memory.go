@@ -10,12 +10,11 @@ import (
 	"github.com/openai/openai-go/v3"
 )
 
-// RefineMemory 在对话结束后跑一次：让 agent 带着工具回顾这段对话，
-// 自己判断有没有值得长期记住的事实——有就用 edit_file 写进 .memory/，
-// 没有就什么都不做。
+// RefineMemory 在对话结束后跑一次：让 agent 带着宿主侧记忆工具回顾这段对话，
+// 结合当前已有记忆快照（带 [#id]）决定是否增删改——没有值得记住的就什么都不做。
 //
 // 这是一次独立的短对话：事件全部丢弃，不写 chat_history、也不推给前端。
-func (a *Agent) RefineMemory(ctx context.Context, reg *tools.Registry, botID int64, transcript string) error {
+func (a *Agent) RefineMemory(ctx context.Context, reg *tools.Registry, botID int64, snap MemorySnapshot, transcript string) error {
 	if strings.TrimSpace(transcript) == "" {
 		return nil
 	}
@@ -26,7 +25,7 @@ func (a *Agent) RefineMemory(ctx context.Context, reg *tools.Registry, botID int
 		Reg:   reg,
 		Prompts: []Prompt{
 			openai.SystemMessage(RefineMemoryPrompt),
-			openai.UserMessage(transcript),
+			openai.UserMessage(FormatRefineMemoryInput(snap, transcript)),
 		},
 	}, func(core.ChatEvent) {})
 }

@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"gin-learn/internal/agent"
 	"gin-learn/internal/agent/sandbox"
 	"gin-learn/internal/storage"
 )
@@ -133,7 +132,6 @@ func main() {
 		stRestoreAcqExec   stats
 		integrityOK        int
 		runPrefix          = fmt.Sprintf("bench-%d", time.Now().Unix())
-		seed               = agent.MemorySeed()
 	)
 
 	// 准备典型工作区测试数据（32 个文本/代码文件，总计 payloadKB）
@@ -149,7 +147,7 @@ func main() {
 
 	for i := 0; i < *coldRuns; i++ {
 		sessionID := fmt.Sprintf("%s-s%d", runPrefix, i)
-		node1 := sandbox.NewManager(ossStore, seed, sbxOpts)
+		node1 := sandbox.NewManager(ossStore, nil, sbxOpts)
 
 		// (1) 首次冷启动 Acquire + First Exec
 		t0 := time.Now()
@@ -205,15 +203,10 @@ func main() {
 			}
 		}
 		marker := fmt.Sprintf("marker-%s", sessionID)
-		memPath := filepath.Join(ws, ".memory", "MEMORY.md")
-		if err := os.MkdirAll(filepath.Dir(memPath), 0o777); err != nil {
+		markerPath := filepath.Join(ws, "workspace_marker.txt")
+		if err := os.WriteFile(markerPath, []byte(marker), 0o644); err != nil {
 			_ = node1.Close()
-			fmt.Fprintf(os.Stderr, "[错误] 创建 .memory 目录失败: %v\n", err)
-			os.Exit(1)
-		}
-		if err := os.WriteFile(memPath, []byte(marker), 0o644); err != nil {
-			_ = node1.Close()
-			fmt.Fprintf(os.Stderr, "[错误] 写入 MEMORY.md 失败: %v\n", err)
+			fmt.Fprintf(os.Stderr, "[错误] 写入 workspace_marker.txt 失败: %v\n", err)
 			os.Exit(1)
 		}
 
@@ -227,7 +220,7 @@ func main() {
 		stHibernate.add(time.Since(th))
 
 		// (3) 模拟跨节点冷恢复：新建空 Manager（本地无容器、无目录），从 MinIO 拉取并重建容器
-		node2 := sandbox.NewManager(ossStore, seed, sbxOpts)
+		node2 := sandbox.NewManager(ossStore, nil, sbxOpts)
 		tr := time.Now()
 		rbox, err := node2.Acquire(ctx, sessionID)
 		restoreAcqDur := time.Since(tr)
@@ -236,7 +229,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "[错误] 第 %d 轮跨节点恢复失败: %v\n", i+1, err)
 			os.Exit(1)
 		}
-		rres, err := rbox.Exec(ctx, "cat /workspace/.memory/MEMORY.md", 10*time.Second)
+		rres, err := rbox.Exec(ctx, "cat /workspace/workspace_marker.txt", 10*time.Second)
 		restoreTotalDur := time.Since(tr)
 		if err != nil || rres.ExitCode != 0 {
 			_ = node2.Close()

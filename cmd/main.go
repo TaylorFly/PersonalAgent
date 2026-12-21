@@ -73,7 +73,7 @@ func run() error {
 	}
 	slog.Info("OSS 初始化完成", "endpoint", cfg.OSS.Endpoint, "bucket", cfg.OSS.Bucket)
 
-	sandboxMgr := sandbox.NewManager(ossStore, agent.MemorySeed(), sandbox.Options{
+	sandboxMgr := sandbox.NewManager(ossStore, nil, sandbox.Options{
 		Image:   cfg.Sandbox.Image,
 		BaseDir: cfg.Sandbox.Dir,
 	})

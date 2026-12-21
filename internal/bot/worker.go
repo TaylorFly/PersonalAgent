@@ -33,6 +33,7 @@ const (
 type workerStore interface {
 	taskStore
 	contextStore
+	memoryStore
 	AppendHistoryForJob(ctx context.Context, jobID int64, nodeID string, epoch int64, chatHistory *ChatHistory) (bool, error)
 	ListHistory(ctx context.Context, botID int64, limit int) ([]ChatHistory, error)
 	ClaimNextJob(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error)
@@ -336,14 +337,21 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 		return err
 	}
 
+	userID := job.UserID
+	if userID <= 0 {
+		if b, err := w.repo.GetBot(ctx, job.BotID); err == nil && b != nil {
+			userID = b.UserID
+		}
+	}
+
 	reg := tools.NewSandboxRegistry(box)
 	registerRemind(w.repo, job.BotID, reg)
 
 	runErr := w.agent.Run(ctx, agent.RunSpec{
-		BotID:     job.BotID,
-		Reg:       reg,
-		Workspace: box.Workspace(),
-		Question:  job.Content,
+		BotID:    job.BotID,
+		Reg:      reg,
+		Memory:   loadMemorySnapshot(ctx, w.repo, userID),
+		Question: job.Content,
 		Store: historyStore{
 			repo:        w.repo,
 			botID:       job.BotID,
@@ -374,12 +382,16 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 		logger.Info("bot 对话完成", "duration", time.Since(started))
 	}
 
-	// 对话结束后整理长期记忆，留在 worker 内与对话串行，避免并发写记忆文件冲突。
-	if err := w.agent.RefineMemory(ctx, reg, job.BotID, w.transcript(ctx, job.BotID)); err != nil {
-		if ctx.Err() != nil {
-			logger.Debug("整理记忆已中止", "err", err)
-		} else {
-			logger.Warn("整理记忆失败", "err", err)
+	// 对话结束后整理用户级长期记忆：仅注入宿主侧记忆工具，不进入沙箱，也不在租约失效或取消后写入。
+	if ctx.Err() == nil && (leaseLost == nil || !leaseLost.Load()) && userID > 0 {
+		memSnap := loadMemorySnapshot(ctx, w.repo, userID)
+		memReg := newMemoryRegistry(w.repo, userID)
+		if err := w.agent.RefineMemory(ctx, memReg, job.BotID, memSnap, w.transcript(ctx, job.BotID)); err != nil {
+			if ctx.Err() != nil {
+				logger.Debug("整理记忆已中止", "err", err)
+			} else {
+				logger.Warn("整理记忆失败", "err", err)
+			}
 		}
 	}
 	logger.Debug("bot 任务执行结束", "duration", time.Since(started))

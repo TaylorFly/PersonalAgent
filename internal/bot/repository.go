@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"time"
 
+	"gin-learn/internal/agent"
 	"gin-learn/internal/agent/queue"
 
 	"gorm.io/gorm"
@@ -402,4 +403,90 @@ func (repo *BotRepository) ListActionableBotIDs(ctx context.Context, now, staleP
 		Limit(limit).
 		Pluck("bot_id", &botIDs).Error
 	return botIDs, err
+}
+
+// UpsertUserSoul 在 user_memories 中写入或更新用户的唯一 soul 记录。
+func (repo *BotRepository) UpsertUserSoul(ctx context.Context, userID int64, content string) error {
+	return repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var rows []UserMemory
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("user_id = ? AND kind = ?", userID, agent.MemoryKindSoul).
+			Order("id asc").
+			Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return tx.Create(&UserMemory{
+				UserID:  userID,
+				Kind:    agent.MemoryKindSoul,
+				Content: content,
+			}).Error
+		}
+		if rows[0].Content != content {
+			if err := tx.Model(&UserMemory{}).
+				Where("id = ?", rows[0].ID).
+				Update("content", content).Error; err != nil {
+				return err
+			}
+		}
+		if len(rows) > 1 {
+			extraIDs := make([]int64, 0, len(rows)-1)
+			for _, r := range rows[1:] {
+				extraIDs = append(extraIDs, r.ID)
+			}
+			return tx.Where("id IN ?", extraIDs).Delete(&UserMemory{}).Error
+		}
+		return nil
+	})
+}
+
+// ListUserMemories 按 id 正序返回用户的所有长期记忆记录（含 soul、user、memory 三类）。
+func (repo *BotRepository) ListUserMemories(ctx context.Context, userID int64) ([]UserMemory, error) {
+	var rows []UserMemory
+	err := repo.db.WithContext(ctx).
+		Where("user_id = ?", userID).
+		Order("id asc").
+		Find(&rows).Error
+	return rows, err
+}
+
+// CreateUserMemory 新增一条用户级长期记忆。
+func (repo *BotRepository) CreateUserMemory(ctx context.Context, mem *UserMemory) error {
+	return repo.db.WithContext(ctx).Create(mem).Error
+}
+
+// UpdateUserMemory 更新归属于 userID 的指定条目（仅限 user / memory）；不存在或不属于该用户返回 (false, nil)。
+func (repo *BotRepository) UpdateUserMemory(ctx context.Context, userID, id int64, content string) (bool, error) {
+	var existing UserMemory
+	err := repo.db.WithContext(ctx).
+		Where("id = ? AND user_id = ? AND kind IN ?", id, userID, []string{agent.MemoryKindUser, agent.MemoryKindMemory}).
+		Take(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if existing.Content == content {
+		return true, nil
+	}
+	res := repo.db.WithContext(ctx).
+		Model(&UserMemory{}).
+		Where("id = ? AND user_id = ? AND kind IN ?", id, userID, []string{agent.MemoryKindUser, agent.MemoryKindMemory}).
+		Update("content", content)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
+}
+
+// DeleteUserMemory 删除归属于 userID 的指定条目（仅限 user / memory）；不存在或不属于该用户返回 (false, nil)。
+func (repo *BotRepository) DeleteUserMemory(ctx context.Context, userID, id int64) (bool, error) {
+	res := repo.db.WithContext(ctx).
+		Where("id = ? AND user_id = ? AND kind IN ?", id, userID, []string{agent.MemoryKindUser, agent.MemoryKindMemory}).
+		Delete(&UserMemory{})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
 }

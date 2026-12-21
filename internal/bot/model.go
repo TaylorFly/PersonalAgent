@@ -86,6 +86,17 @@ func (BotContext) TableName() string  { return "bot_context" }
 func (BotTask) TableName() string     { return "bot_tasks" }
 func (BotJob) TableName() string      { return "bot_jobs" }
 func (Bot) TableName() string         { return "bots" }
+func (UserMemory) TableName() string  { return "user_memories" }
+
+// UserMemory 持久化用户级长期记忆，按 kind 区分 soul（人格设定）、user（用户画像）、memory（助手笔记），跨会话共享。
+type UserMemory struct {
+	ID        int64     `gorm:"primaryKey" json:"id"`
+	UserID    int64     `json:"user_id"`
+	Kind      string    `gorm:"size:16" json:"kind"` // soul, user, memory
+	Content   string    `gorm:"type:mediumtext" json:"content"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
 
 // BotContext 是每个 bot 的上下文状态：一份摘要 + 水位线。
 // 它只影响"发给模型什么"，不影响 chat_history 里的完整记录。

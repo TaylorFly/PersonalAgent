@@ -33,9 +33,9 @@ type RunSpec struct {
 	BotID int64
 	Reg   *tools.Registry
 
-	Store     Store  // 历史来源，可为 nil
-	Workspace string // 沙箱目录，用来读记忆块
-	Question  string // 本次提问，配合 Store 使用
+	Store    Store          // 历史来源，可为 nil
+	Memory   MemorySnapshot // 用户级记忆快照，跨会话共享
+	Question string         // 本次提问，配合 Store 使用
 
 	Prompts []Prompt // Store 为 nil 时直接用它
 }
@@ -85,7 +85,7 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 		if err != nil {
 			return fail(emit, err, botID)
 		}
-		prompts = messages(runSpec.Workspace, summary, items, runSpec.Question)
+		prompts = messages(runSpec.Memory, summary, items, runSpec.Question)
 	}
 
 	for step := range maxSteps {
