@@ -20,6 +20,7 @@ import (
 	"gin-learn/internal/config"
 	"gin-learn/internal/router"
 	"gin-learn/internal/storage"
+	"gin-learn/internal/telegram"
 	"gin-learn/internal/user"
 	"gin-learn/internal/util"
 
@@ -119,6 +120,21 @@ func run() error {
 	botService := bot.NewBotService(botRepo, dispatcher, coord)
 	botHandler := bot.NewBotHandler(botService, bus)
 	botWorker := bot.NewWorker(botRepo, ag, bus, dispatcher, sandboxMgr, coord, mcpMgr, cfg.Worker.Concurrency, cfg.Worker.IdleTimeout)
+
+	if cfg.Telegram.Token != "" {
+		if cfg.Telegram.UserID <= 0 || cfg.Telegram.BotID <= 0 {
+			slog.Warn("已设置 TG_BOT_TOKEN 但缺少有效的 TG_USER_ID / TG_BOT_ID，跳过 Telegram 接入")
+		} else {
+			tgBot := telegram.New(telegram.Config{
+				Token:          cfg.Telegram.Token,
+				UserID:         cfg.Telegram.UserID,
+				BotID:          cfg.Telegram.BotID,
+				AllowedChatIDs: cfg.Telegram.AllowedChatIDs,
+			}, botService)
+			botWorker.SetNotifier(tgBot)
+			go tgBot.Run(rootCtx)
+		}
+	}
 
 	go func() {
 		if err := botWorker.Run(rootCtx); err != nil {

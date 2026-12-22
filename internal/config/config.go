@@ -21,8 +21,16 @@ type Config struct {
 	OSS     OSSConfig
 	OpenAI  OpenAIConfig
 	Sandbox SandboxConfig
-	Worker  WorkerConfig
-	MCP     MCPConfig
+	Worker   WorkerConfig
+	MCP      MCPConfig
+	Telegram TelegramConfig
+}
+
+type TelegramConfig struct {
+	Token          string
+	AllowedChatIDs []int64
+	UserID         int64
+	BotID          int64
 }
 
 type RedisConfig struct {
@@ -111,6 +119,12 @@ func Load() (*Config, error) {
 			IdleTimeout: envPositiveDuration("SANDBOX_IDLE_TIMEOUT", 10*time.Minute),
 		},
 		MCP: loadMCPConfig(os.Environ()),
+		Telegram: TelegramConfig{
+			Token:          strings.TrimSpace(os.Getenv("TG_BOT_TOKEN")),
+			AllowedChatIDs: envInt64List("TG_ALLOWED_CHAT_IDS"),
+			UserID:         envInt64("TG_USER_ID", 0),
+			BotID:          envInt64("TG_BOT_ID", 0),
+		},
 	}
 
 	if len(missing) > 0 {
@@ -137,6 +151,40 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+func envInt64(key string, fallback int64) int64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		slog.Warn("环境变量整数格式不合法，使用默认值", "key", key, "value", raw, "default", fallback, "err", err)
+		return fallback
+	}
+	return n
+}
+
+func envInt64List(key string) []int64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	var out []int64
+	for part := range strings.SplitSeq(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(part, 10, 64)
+		if err != nil {
+			slog.Warn("环境变量整数列表项不合法，已跳过", "key", key, "item", part, "err", err)
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 func envPositiveInt(key string, fallback int) int {

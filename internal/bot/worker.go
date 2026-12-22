@@ -57,6 +57,10 @@ type toolRegistrar interface {
 	RegisterTools(ctx context.Context, reg *tools.Registry)
 }
 
+type EventNotifier interface {
+	Notify(ctx context.Context, botID int64, ev core.ChatEventVO)
+}
+
 // Worker 负责唤醒消费、数据库任务抢占与租约续约、兜底扫库恢复、沙箱获取与休眠以及 Agent 执行。
 type Worker struct {
 	repo        workerStore
@@ -66,6 +70,7 @@ type Worker struct {
 	sandboxes   *sandbox.Manager
 	coord       botCoordinator
 	extraTools  toolRegistrar
+	notifier    EventNotifier
 	concurrency int
 	idleTimeout time.Duration
 
@@ -107,6 +112,11 @@ func NewWorker(
 		stalePendingGrace:  defaultStalePendingGrace,
 	}
 	return w
+}
+
+// SetNotifier 注册可选的外部渠道通知器（如 Telegram Bot），仅在当前执行节点推送最终回复或错误。
+func (w *Worker) SetNotifier(n EventNotifier) {
+	w.notifier = n
 }
 
 // Run 启动节点唤醒调度器与数据库兜底扫库协程；单个 bot 空闲超时后回调 HibernateBot 归档休眠。
@@ -514,6 +524,13 @@ func (w *Worker) publish(ctx context.Context, job *BotJob, ev core.ChatEvent, le
 		return
 	}
 	w.emitBus(vo)
+	if w.notifier != nil && (vo.Type == core.EventAnswer || vo.Type == core.EventError) {
+		go func(event core.ChatEventVO) {
+			notifyCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			w.notifier.Notify(notifyCtx, event.BotID, event)
+		}(vo)
+	}
 }
 
 // transcript 把最近的对话压成纯文本给记忆整理任务。
