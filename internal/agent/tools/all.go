@@ -13,6 +13,6 @@ func NewSandboxRegistry(box *sandbox.Docker) *Registry {
 		Add("list_dir", "列出目录下的文件和子目录。", ft.ListDir).
 		Add("search_files", "在文本文件里搜索子串，返回 文件:行号: 内容。", ft.SearchFiles).
 		Add("file_info", "查看文件或目录的元信息（大小、权限、修改时间、行数）。", ft.FileInfo).
-		Add("bash", "在隔离沙箱里执行 shell 命令。沙箱断网、非 root、根只读，只有 /workspace 可写。"+
+		Add("bash", "在隔离沙箱里执行 shell 命令。非 root、根只读，只有 /workspace 可写。"+
 			"不支持交互式命令；每次执行是独立进程，不保留 cd/export 状态，要持久化请写文件。", newBashTool(box))
 }

@@ -102,7 +102,6 @@ func Start(ctx context.Context, sessionID string, seed map[string]string, opts O
 	args := []string{
 		"run", "-d", "--rm",
 		"--name", name,
-		"--network", "none",
 		"--read-only",
 		"--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
 		"--cap-drop", "ALL",
