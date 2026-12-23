@@ -32,7 +32,7 @@ func (f *fakeWorkerStore) SaveSummaryForJob(ctx context.Context, jobID int64, no
 	}
 	return nil
 }
-func (f *fakeWorkerStore) ListHistorySince(context.Context, int64, int64) ([]ChatHistory, error) {
+func (f *fakeWorkerStore) ListHistoryFrom(context.Context, int64, int64) ([]ChatHistory, error) {
 	return nil, nil
 }
 func (f *fakeWorkerStore) AppendHistoryForJob(ctx context.Context, jobID int64, nodeID string, epoch int64, chatHistory *ChatHistory) (bool, error) {

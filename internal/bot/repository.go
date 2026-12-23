@@ -180,6 +180,16 @@ func (repo *BotRepository) ListHistorySince(ctx context.Context, botID, afterID 
 	return rows, err
 }
 
+// ListHistoryFrom 取 id >= fromID 的聊天记录（正序），供上下文压缩水位线 first_kept_id 使用。0 表示全部。
+func (repo *BotRepository) ListHistoryFrom(ctx context.Context, botID, fromID int64) ([]ChatHistory, error) {
+	var rows []ChatHistory
+	err := repo.db.WithContext(ctx).
+		Where("bot_id = ? and id >= ?", botID, fromID).
+		Order("id asc").
+		Find(&rows).Error
+	return rows, err
+}
+
 // ListHistory 取某个 bot 的聊天记录，按时间正序返回（老 -> 新）。
 // limit > 0 时只取最近 limit 条；limit <= 0（如 -1）表示全部。
 func (repo *BotRepository) ListHistory(ctx context.Context, botID int64, limit int) ([]ChatHistory, error) {

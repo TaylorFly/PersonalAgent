@@ -12,7 +12,7 @@ import (
 
 type contextStore interface {
 	GetContext(ctx context.Context, botID int64) (*BotContext, error)
-	ListHistorySince(ctx context.Context, botID, afterID int64) ([]ChatHistory, error)
+	ListHistoryFrom(ctx context.Context, botID, fromID int64) ([]ChatHistory, error)
 	SaveSummaryForJob(ctx context.Context, jobID int64, nodeID string, epoch int64, botID int64, summary string, firstKeptID int64, tokensBefore int) error
 }
 
@@ -25,13 +25,13 @@ type historyStore struct {
 	onLeaseLost func()
 }
 
-// Load 读水位线之后的全部历史，转成 agent 能用的形状。
+// Load 读水位线之后的全部历史（含 FirstKeptID 本身），转成 agent 能用的形状。
 func (s historyStore) Load(ctx context.Context) (string, []agent.Item, error) {
 	state, err := s.repo.GetContext(ctx, s.botID)
 	if err != nil {
 		return "", nil, err
 	}
-	rows, err := s.repo.ListHistorySince(ctx, s.botID, state.FirstKeptID)
+	rows, err := s.repo.ListHistoryFrom(ctx, s.botID, state.FirstKeptID)
 	if err != nil {
 		return "", nil, err
 	}
