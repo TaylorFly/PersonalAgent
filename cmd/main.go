@@ -76,8 +76,12 @@ func run() error {
 	slog.Info("OSS 初始化完成", "endpoint", cfg.OSS.Endpoint, "bucket", cfg.OSS.Bucket)
 
 	sandboxMgr := sandbox.NewManager(ossStore, nil, sandbox.Options{
-		Image:   cfg.Sandbox.Image,
-		BaseDir: cfg.Sandbox.Dir,
+		Image:     cfg.Sandbox.Image,
+		BaseDir:   cfg.Sandbox.Dir,
+		Runtime:   cfg.Sandbox.Runtime,
+		Memory:    cfg.Sandbox.Memory,
+		CPUs:      cfg.Sandbox.CPUs,
+		PidsLimit: cfg.Sandbox.PidsLimit,
 	})
 	defer func() {
 		if err := sandboxMgr.Close(); err != nil {

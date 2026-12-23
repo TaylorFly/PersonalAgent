@@ -6,9 +6,45 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestBuildRunArgs(t *testing.T) {
+	defaultArgs := buildRunArgs("agent-sbx-1", "/tmp/ws", Options{})
+	if slices.Contains(defaultArgs, "--runtime") {
+		t.Fatalf("未配置 Runtime 时不应传入 --runtime: %v", defaultArgs)
+	}
+	for _, pair := range [][2]string{
+		{"--memory", "512m"},
+		{"--cpus", "1"},
+		{"--pids-limit", "256"},
+	} {
+		idx := slices.Index(defaultArgs, pair[0])
+		if idx < 0 || idx+1 >= len(defaultArgs) || defaultArgs[idx+1] != pair[1] {
+			t.Fatalf("默认参数缺少 %s %s: %v", pair[0], pair[1], defaultArgs)
+		}
+	}
+
+	gvisorArgs := buildRunArgs("agent-sbx-1", "/tmp/ws", Options{
+		Runtime:   "runsc",
+		Memory:    "1g",
+		CPUs:      "2",
+		PidsLimit: 128,
+	})
+	for _, pair := range [][2]string{
+		{"--runtime", "runsc"},
+		{"--memory", "1g"},
+		{"--cpus", "2"},
+		{"--pids-limit", "128"},
+	} {
+		idx := slices.Index(gvisorArgs, pair[0])
+		if idx < 0 || idx+1 >= len(gvisorArgs) || gvisorArgs[idx+1] != pair[1] {
+			t.Fatalf("gVisor 参数缺少 %s %s: %v", pair[0], pair[1], gvisorArgs)
+		}
+	}
+}
 
 func TestDockerTimeoutRestartsContainer(t *testing.T) {
 	dir := t.TempDir()

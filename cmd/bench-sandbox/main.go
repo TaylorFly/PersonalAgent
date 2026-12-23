@@ -116,7 +116,8 @@ func main() {
 	}
 	_ = os.Chmod(tmpDir, 0o777)
 	defer os.RemoveAll(tmpDir)
-	sbxOpts := sandbox.Options{Image: img, BaseDir: tmpDir}
+	runtime := strings.TrimSpace(os.Getenv("SANDBOX_RUNTIME"))
+	sbxOpts := sandbox.Options{Image: img, BaseDir: tmpDir, Runtime: runtime}
 
 	fmt.Printf("=== AgentHub 沙箱热池 vs 冷启动 / OSS 跨节点恢复测评 ===\n")
 	fmt.Printf("配置: image=%s | oss=%s/%s | cold_runs=%d | warm_runs=%d | workspace_payload=%d KB\n\n",

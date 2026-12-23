@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,10 +19,13 @@ const (
 	// Workspace 是容器内唯一可写的目录
 	Workspace = "/workspace"
 
-	defaultImage   = "agent-sandbox:dev"
-	defaultBaseDir = "data/sandboxes"
-	defaultTimeout = 60 * time.Second
-	maxOutput      = 32 << 10 // 给模型看的输出上限
+	defaultImage     = "agent-sandbox:dev"
+	defaultBaseDir   = "data/sandboxes"
+	defaultMemory    = "512m"
+	defaultCPUs      = "1"
+	defaultPidsLimit = 256
+	defaultTimeout   = 60 * time.Second
+	maxOutput        = 32 << 10 // 给模型看的输出上限
 )
 
 // Result 是一次命令执行的结果。
@@ -61,10 +65,14 @@ type Docker struct {
 	mu     sync.Mutex // 同一会话的命令串行执行
 }
 
-// Options 控制容器镜像与宿主机工作区根目录，留空时回退默认值。
+// Options 控制容器镜像、运行时、资源配额与宿主机工作区根目录，留空时回退默认值。
 type Options struct {
-	Image   string
-	BaseDir string
+	Image     string
+	BaseDir   string
+	Runtime   string // 可选：填 "runsc" 启用 gVisor，留空使用 Docker 默认运行时
+	Memory    string
+	CPUs      string
+	PidsLimit int
 }
 
 func (o Options) image() string {
@@ -79,6 +87,29 @@ func (o Options) baseDir() string {
 		return o.BaseDir
 	}
 	return defaultBaseDir
+}
+
+func (o Options) runtime() string { return strings.TrimSpace(o.Runtime) }
+
+func (o Options) memory() string {
+	if m := strings.TrimSpace(o.Memory); m != "" {
+		return m
+	}
+	return defaultMemory
+}
+
+func (o Options) cpus() string {
+	if c := strings.TrimSpace(o.CPUs); c != "" {
+		return c
+	}
+	return defaultCPUs
+}
+
+func (o Options) pidsLimit() int {
+	if o.PidsLimit > 0 {
+		return o.PidsLimit
+	}
+	return defaultPidsLimit
 }
 
 // Start 起一个新容器。sessionID 决定容器名和宿主机 workspace 目录。
@@ -99,22 +130,33 @@ func Start(ctx context.Context, sessionID string, seed map[string]string, opts O
 	// 启动前清理同名残留容器，避免服务异常重启后 docker run 报名称冲突
 	_ = exec.CommandContext(ctx, "docker", "rm", "-f", name).Run()
 
-	args := []string{
-		"run", "-d", "--rm",
+	args := buildRunArgs(name, hostWS, opts)
+	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("启动沙箱失败: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return &Docker{name: name, hostWS: hostWS}, nil
+}
+
+func buildRunArgs(name, hostWS string, opts Options) []string {
+	args := []string{"run", "-d", "--rm"}
+	if rt := opts.runtime(); rt != "" {
+		args = append(args, "--runtime", rt)
+	}
+	args = append(args,
 		"--name", name,
 		"--read-only",
 		"--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
+		"--memory", opts.memory(),
+		"--cpus", opts.cpus(),
+		"--pids-limit", strconv.Itoa(opts.pidsLimit()),
 		"--user", "1000:1000",
 		"--workdir", Workspace,
-		"-v", hostWS + ":" + Workspace + ":rw",
+		"-v", hostWS+":"+Workspace+":rw",
 		opts.image(), "sleep", "infinity",
-	}
-	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("启动沙箱失败: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return &Docker{name: name, hostWS: hostWS}, nil
+	)
+	return args
 }
 
 // Workspace 返回宿主机侧的 workspace 路径。

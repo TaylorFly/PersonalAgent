@@ -54,8 +54,12 @@ type OpenAIConfig struct {
 }
 
 type SandboxConfig struct {
-	Image string
-	Dir   string
+	Image     string
+	Dir       string
+	Runtime   string
+	Memory    string
+	CPUs      string
+	PidsLimit int
 }
 
 type WorkerConfig struct {
@@ -111,8 +115,12 @@ func Load() (*Config, error) {
 			APIKey:  require("OPENAI_API_KEY"),
 		},
 		Sandbox: SandboxConfig{
-			Image: envOr("SANDBOX_IMAGE", "agent-sandbox:dev"),
-			Dir:   envOr("SANDBOX_DIR", "data/sandboxes"),
+			Image:     envOr("SANDBOX_IMAGE", "agent-sandbox:dev"),
+			Dir:       envOr("SANDBOX_DIR", "data/sandboxes"),
+			Runtime:   strings.TrimSpace(os.Getenv("SANDBOX_RUNTIME")),
+			Memory:    envOr("SANDBOX_MEMORY", "512m"),
+			CPUs:      envOr("SANDBOX_CPUS", "1"),
+			PidsLimit: envPositiveInt("SANDBOX_PIDS_LIMIT", 256),
 		},
 		Worker: WorkerConfig{
 			Concurrency: envPositiveInt("RUN_CONCURRENCY", 4),
