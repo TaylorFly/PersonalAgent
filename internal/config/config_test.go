@@ -1,33 +1,47 @@
 package config
 
 import (
+	"os"
+	"strings"
 	"testing"
-	"time"
 )
 
-func TestLoadMCPConfigFromFlatEnvVars(t *testing.T) {
-	cfg := loadMCPConfig([]string{
-		"MCP_TAVILY_URL=https://tavily.ivanli.cc/mcp",
-		"MCP_TAVILY_TOKEN=th-test-token",
-		"MCP_TAVILY_TIMEOUT=90s",
-		"MCP_CUSTOM_SEARCH_URL=https://search.example/mcp",
-		"MCP_CUSTOM_SEARCH_TOKEN=Bearer already-prefixed",
-		"MCP_EMPTY_URL=",
-		"OTHER_VAR=ignored",
-	})
-
-	if len(cfg.Servers) != 2 {
-		t.Fatalf("expected 2 servers, got %d: %+v", len(cfg.Servers), cfg.Servers)
+func setupConfigEnv(t *testing.T) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	for _, key := range []string{"DATABASE_URL", "JWT_SECRET", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY"} {
+		t.Setenv(key, "test")
 	}
+}
 
-	// 按服务名排序，确保工具注册顺序稳定
-	first := cfg.Servers[0]
-	if first.Name != "custom-search" || first.URL != "https://search.example/mcp" || first.Headers["Authorization"] != "Bearer already-prefixed" || !first.Enabled {
-		t.Fatalf("unexpected first server: %+v", first)
+func TestDotEnvOverridesExportedValuesOnRestart(t *testing.T) {
+	setupConfigEnv(t)
+	t.Setenv("TAVILY_SEARCH_API_KEY", "old-key")
+	const file = `OPENAI_MODEL="from file"
+TAVILY_SEARCH_API_KEY=test-key
+`
+	if err := os.WriteFile(".env", []byte(file), 0600); err != nil {
+		t.Fatal(err)
 	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TavilySearchAPIKey != "test-key" {
+		t.Fatal("expected Tavily key from .env")
+	}
+	if cfg.OpenAI.Model != "from file" || cfg.OpenAI.APIKey != "test" {
+		t.Fatal("expected file values with environment fallback for missing keys")
+	}
+}
 
-	second := cfg.Servers[1]
-	if second.Name != "tavily" || second.URL != "https://tavily.ivanli.cc/mcp" || second.Headers["Authorization"] != "Bearer th-test-token" || second.Timeout != 90*time.Second || !second.Enabled {
-		t.Fatalf("unexpected second server: %+v", second)
+func TestInvalidDotEnv(t *testing.T) {
+	setupConfigEnv(t)
+	if err := os.WriteFile(".env", []byte(`JWT_SECRET="unterminated-secret`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), ".env") || strings.Contains(err.Error(), "unterminated-secret") {
+		t.Fatal("expected a .env error without file contents")
 	}
 }

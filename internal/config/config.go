@@ -1,14 +1,15 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/joho/godotenv"
 )
 
 type Config struct {
@@ -17,13 +18,13 @@ type Config struct {
 	DatabaseURL string
 	JWTSecret   string
 
-	Redis   RedisConfig
-	OSS     OSSConfig
-	OpenAI  OpenAIConfig
-	Sandbox SandboxConfig
-	Worker   WorkerConfig
-	MCP      MCPConfig
-	Telegram TelegramConfig
+	Redis              RedisConfig
+	OSS                OSSConfig
+	OpenAI             OpenAIConfig
+	Sandbox            SandboxConfig
+	Worker             WorkerConfig
+	TavilySearchAPIKey string
+	Telegram           TelegramConfig
 }
 
 type TelegramConfig struct {
@@ -67,21 +68,17 @@ type WorkerConfig struct {
 	IdleTimeout time.Duration
 }
 
-type MCPConfig struct {
-	Servers []MCPServerConfig
-}
-
-type MCPServerConfig struct {
-	Name    string
-	Type    string
-	URL     string
-	Headers map[string]string
-	Timeout time.Duration
-	Enabled bool
-}
-
-// Load 一次性从环境变量加载全部服务配置，缺失必填项时返回错误。
+// Load 启动时优先使用工作目录的 .env，避免终端之前导出的旧值覆盖文件中的修改。
 func Load() (*Config, error) {
+	if err := godotenv.Overload(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			return nil, fmt.Errorf("读取 .env 失败: %w", err)
+		}
+		// 解析器的报错可能包含密钥原文。
+		return nil, errors.New(".env 格式错误，请检查变量名、等号和引号")
+	}
+
 	var missing []string
 	require := func(key string) string {
 		v := strings.TrimSpace(os.Getenv(key))
@@ -126,7 +123,7 @@ func Load() (*Config, error) {
 			Concurrency: envPositiveInt("RUN_CONCURRENCY", 4),
 			IdleTimeout: envPositiveDuration("SANDBOX_IDLE_TIMEOUT", 10*time.Minute),
 		},
-		MCP: loadMCPConfig(os.Environ()),
+		TavilySearchAPIKey: strings.TrimSpace(os.Getenv("TAVILY_SEARCH_API_KEY")),
 		Telegram: TelegramConfig{
 			Token:          strings.TrimSpace(os.Getenv("TG_BOT_TOKEN")),
 			AllowedChatIDs: envInt64List("TG_ALLOWED_CHAT_IDS"),
@@ -238,71 +235,4 @@ func resolveNodeID() string {
 		return host
 	}
 	return "node-1"
-}
-
-// loadMCPConfig 从扁平环境变量读取远程 HTTP MCP 配置：
-//
-//	MCP_<NAME>_URL=https://...
-//	MCP_<NAME>_TOKEN=...        （可选，自动拼成 Authorization: Bearer ...）
-//	MCP_<NAME>_TIMEOUT=60s      （可选，单次调用超时）
-//
-// 按服务名排序返回，保证注册给模型的工具顺序稳定。
-func loadMCPConfig(environ []string) MCPConfig {
-	envMap := make(map[string]string, len(environ))
-	for _, kv := range environ {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		envMap[k] = strings.TrimSpace(v)
-	}
-
-	byName := map[string]MCPServerConfig{}
-	for k, url := range envMap {
-		if url == "" || !strings.HasPrefix(k, "MCP_") || !strings.HasSuffix(k, "_URL") {
-			continue
-		}
-		rawName := strings.TrimSuffix(strings.TrimPrefix(k, "MCP_"), "_URL")
-		if rawName == "" {
-			continue
-		}
-
-		name := strings.ToLower(strings.ReplaceAll(rawName, "_", "-"))
-		var headers map[string]string
-		if tok := envMap["MCP_"+rawName+"_TOKEN"]; tok != "" {
-			if !strings.HasPrefix(strings.ToLower(tok), "bearer ") {
-				tok = "Bearer " + tok
-			}
-			headers = map[string]string{"Authorization": tok}
-		}
-
-		var timeout time.Duration
-		if rawTimeout := envMap["MCP_"+rawName+"_TIMEOUT"]; rawTimeout != "" {
-			d, err := time.ParseDuration(rawTimeout)
-			if err != nil || d <= 0 {
-				slog.Warn("MCP 超时配置格式不合法，使用默认值", "key", "MCP_"+rawName+"_TIMEOUT", "value", rawTimeout, "err", err)
-			} else {
-				timeout = d
-			}
-		}
-
-		byName[name] = MCPServerConfig{
-			Name:    name,
-			Type:    "http",
-			URL:     url,
-			Headers: headers,
-			Timeout: timeout,
-			Enabled: true,
-		}
-	}
-
-	if len(byName) == 0 {
-		return MCPConfig{}
-	}
-	names := slices.Sorted(maps.Keys(byName))
-	servers := make([]MCPServerConfig, 0, len(names))
-	for _, name := range names {
-		servers = append(servers, byName[name])
-	}
-	return MCPConfig{Servers: servers}
 }

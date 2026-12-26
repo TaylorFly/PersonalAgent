@@ -12,7 +12,6 @@ import (
 
 	"gin-learn/internal/agent"
 	"gin-learn/internal/agent/core"
-	"gin-learn/internal/agent/mcp"
 	"gin-learn/internal/agent/queue"
 	"gin-learn/internal/agent/sandbox"
 	"gin-learn/internal/bot"
@@ -96,18 +95,6 @@ func run() error {
 		Model:   cfg.OpenAI.Model,
 	})
 
-	mcpMgr := initMCP(rootCtx, cfg.MCP)
-	defer func() {
-		if mcpMgr == nil {
-			return
-		}
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := mcpMgr.Close(closeCtx); err != nil {
-			slog.Warn("关闭 MCP 会话失败", "err", err)
-		}
-	}()
-
 	jwtMgr, err := util.NewManager(cfg.JWTSecret)
 	if err != nil {
 		return err
@@ -123,7 +110,7 @@ func run() error {
 
 	botService := bot.NewBotService(botRepo, dispatcher, coord)
 	botHandler := bot.NewBotHandler(botService, bus)
-	botWorker := bot.NewWorker(botRepo, ag, bus, dispatcher, sandboxMgr, coord, mcpMgr, cfg.Worker.Concurrency, cfg.Worker.IdleTimeout)
+	botWorker := bot.NewWorker(botRepo, ag, bus, dispatcher, sandboxMgr, coord, cfg.TavilySearchAPIKey, cfg.Worker.Concurrency, cfg.Worker.IdleTimeout)
 
 	if cfg.Telegram.Token != "" {
 		if cfg.Telegram.UserID <= 0 || cfg.Telegram.BotID <= 0 {
@@ -213,27 +200,4 @@ func initOSS(ctx context.Context, cfg config.OSSConfig) (*storage.OSSStore, erro
 		Bucket:    cfg.Bucket,
 		UseSSL:    cfg.UseSSL,
 	})
-}
-
-func initMCP(ctx context.Context, cfg config.MCPConfig) *mcp.Manager {
-	if len(cfg.Servers) == 0 {
-		slog.Info("未配置远程 MCP 服务（如需启用请设置 MCP_<NAME>_URL）")
-		return nil
-	}
-	servers := make([]mcp.ServerConfig, 0, len(cfg.Servers))
-	for _, s := range cfg.Servers {
-		servers = append(servers, mcp.ServerConfig{
-			Name:    s.Name,
-			Type:    s.Type,
-			URL:     s.URL,
-			Headers: s.Headers,
-			Timeout: s.Timeout,
-			Enabled: s.Enabled,
-		})
-	}
-	mgr := mcp.NewManager(servers, nil)
-	startCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	mgr.Start(startCtx)
-	return mgr
 }

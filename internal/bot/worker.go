@@ -53,10 +53,6 @@ type workerQueue interface {
 	Run(ctx context.Context, concurrency int, idleTimeout time.Duration, drain func(context.Context, int64) bool, onIdle func(botID int64)) error
 }
 
-type toolRegistrar interface {
-	RegisterTools(ctx context.Context, reg *tools.Registry)
-}
-
 type EventNotifier interface {
 	Notify(ctx context.Context, botID int64, ev core.ChatEventVO)
 }
@@ -69,7 +65,7 @@ type Worker struct {
 	queue       workerQueue
 	sandboxes   *sandbox.Manager
 	coord       botCoordinator
-	extraTools  toolRegistrar
+	tavilyKey   string
 	notifier    EventNotifier
 	concurrency int
 	idleTimeout time.Duration
@@ -90,7 +86,7 @@ func NewWorker(
 	dispatcher *queue.Dispatcher,
 	sandboxes *sandbox.Manager,
 	coord botCoordinator,
-	extraTools toolRegistrar,
+	tavilyKey string,
 	concurrency int,
 	idleTimeout time.Duration,
 ) *Worker {
@@ -101,7 +97,7 @@ func NewWorker(
 		queue:              dispatcher,
 		sandboxes:          sandboxes,
 		coord:              coord,
-		extraTools:         extraTools,
+		tavilyKey:          tavilyKey,
 		concurrency:        concurrency,
 		idleTimeout:        idleTimeout,
 		leaseTTL:           defaultJobLeaseTTL,
@@ -363,9 +359,7 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 
 	reg := tools.NewSandboxRegistry(box)
 	registerRemind(w.repo, job.BotID, reg)
-	if w.extraTools != nil {
-		w.extraTools.RegisterTools(ctx, reg)
-	}
+	tools.RegisterTavily(reg, w.tavilyKey)
 
 	runErr := w.agent.Run(ctx, agent.RunSpec{
 		BotID:    job.BotID,
