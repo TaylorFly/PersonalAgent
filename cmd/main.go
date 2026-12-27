@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gin-learn/internal/agent"
+	"gin-learn/internal/agent/browser"
 	"gin-learn/internal/agent/core"
 	"gin-learn/internal/agent/queue"
 	"gin-learn/internal/agent/sandbox"
@@ -74,7 +75,7 @@ func run() error {
 	}
 	slog.Info("OSS 初始化完成", "endpoint", cfg.OSS.Endpoint, "bucket", cfg.OSS.Bucket)
 
-	sandboxMgr := sandbox.NewManager(ossStore, nil, sandbox.Options{
+	sandboxMgr := sandbox.NewManager(ossStore, sandbox.Options{
 		Image:     cfg.Sandbox.Image,
 		BaseDir:   cfg.Sandbox.Dir,
 		Runtime:   cfg.Sandbox.Runtime,
@@ -104,14 +105,22 @@ func run() error {
 	userService := user.NewUserService(userRepo, jwtMgr)
 	userHandler := user.NewUserHandler(userService)
 
+	browserMgr, err := browser.NewManager(rootCtx, cfg.Browser, cfg.NodeID)
+	if err != nil {
+		return err
+	}
+	defer browserMgr.Close()
+	aead, err := config.BrowserStateCipher()
+	if err != nil {
+		return err
+	}
+
 	botRepo := bot.NewBotRepository(db)
-
+	browsing := bot.NewBrowsing(browserMgr, botRepo, rdb, aead)
 	dispatcher := queue.NewDispatcher(coord)
-
 	botService := bot.NewBotService(botRepo, dispatcher, coord)
-	botHandler := bot.NewBotHandler(botService, bus)
-	botWorker := bot.NewWorker(botRepo, ag, bus, dispatcher, sandboxMgr, coord, cfg.TavilySearchAPIKey, cfg.Worker.Concurrency, cfg.Worker.IdleTimeout)
-
+	botHandler := bot.NewBotHandler(botService, bus, browsing)
+	var notifier bot.EventNotifier
 	if cfg.Telegram.Token != "" {
 		if cfg.Telegram.UserID <= 0 || cfg.Telegram.BotID <= 0 {
 			slog.Warn("已设置 TG_BOT_TOKEN 但缺少有效的 TG_USER_ID / TG_BOT_ID，跳过 Telegram 接入")
@@ -122,10 +131,15 @@ func run() error {
 				BotID:          cfg.Telegram.BotID,
 				AllowedChatIDs: cfg.Telegram.AllowedChatIDs,
 			}, botService)
-			botWorker.SetNotifier(tgBot)
+			notifier = tgBot
 			go tgBot.Run(rootCtx)
 		}
 	}
+
+	botWorker := bot.NewWorker(
+		botRepo, ag, bus, dispatcher, sandboxMgr, browsing, coord, cfg.TavilySearchAPIKey, notifier,
+		cfg.Worker.Concurrency, cfg.Worker.IdleTimeout,
+	)
 
 	go func() {
 		if err := botWorker.Run(rootCtx); err != nil {

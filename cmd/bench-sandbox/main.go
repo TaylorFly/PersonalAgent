@@ -148,7 +148,7 @@ func main() {
 
 	for i := 0; i < *coldRuns; i++ {
 		sessionID := fmt.Sprintf("%s-s%d", runPrefix, i)
-		node1 := sandbox.NewManager(ossStore, nil, sbxOpts)
+		node1 := sandbox.NewManager(ossStore, sbxOpts)
 
 		// (1) 首次冷启动 Acquire + First Exec
 		t0 := time.Now()
@@ -221,7 +221,7 @@ func main() {
 		stHibernate.add(time.Since(th))
 
 		// (3) 模拟跨节点冷恢复：新建空 Manager（本地无容器、无目录），从 MinIO 拉取并重建容器
-		node2 := sandbox.NewManager(ossStore, nil, sbxOpts)
+		node2 := sandbox.NewManager(ossStore, sbxOpts)
 		tr := time.Now()
 		rbox, err := node2.Acquire(ctx, sessionID)
 		restoreAcqDur := time.Since(tr)

@@ -17,17 +17,15 @@ type WorkspaceStore interface {
 // Manager 维护本机热容器池，并在冷启动恢复与空闲休眠时同步远端存储。
 type Manager struct {
 	store WorkspaceStore
-	seed  map[string]string
 	opts  Options
 
 	mu sync.Mutex
 	m  map[string]*Docker
 }
 
-func NewManager(store WorkspaceStore, seed map[string]string, opts Options) *Manager {
+func NewManager(store WorkspaceStore, opts Options) *Manager {
 	return &Manager{
 		store: store,
-		seed:  seed,
 		opts:  opts,
 		m:     make(map[string]*Docker),
 	}
@@ -60,7 +58,7 @@ func (m *Manager) Acquire(ctx context.Context, sessionID string) (*Docker, error
 		return nil, err
 	}
 
-	d, err = Start(ctx, sessionID, m.seed, m.opts)
+	d, err = Start(ctx, sessionID, m.opts)
 	if err != nil {
 		return nil, err
 	}
@@ -72,9 +70,6 @@ func (m *Manager) Acquire(ctx context.Context, sessionID string) (*Docker, error
 }
 
 func (m *Manager) restoreWorkspace(ctx context.Context, sessionID, hostWS string) error {
-	if m.store == nil {
-		return nil
-	}
 	if _, err := os.Stat(hostWS); !os.IsNotExist(err) {
 		return nil
 	}
@@ -106,10 +101,8 @@ func (m *Manager) Hibernate(ctx context.Context, sessionID string) error {
 	if err := d.Close(); err != nil {
 		return fmt.Errorf("休眠销毁容器失败: %w", err)
 	}
-	if m.store != nil {
-		if err := m.store.UploadDir(ctx, sessionID, d.Workspace()); err != nil {
-			return fmt.Errorf("休眠上传工作区失败: %w", err)
-		}
+	if err := m.store.UploadDir(ctx, sessionID, d.Workspace()); err != nil {
+		return fmt.Errorf("休眠上传工作区失败: %w", err)
 	}
 	if err := os.RemoveAll(d.Workspace()); err != nil {
 		return fmt.Errorf("清理本地工作区失败: %w", err)

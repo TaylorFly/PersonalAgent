@@ -77,10 +77,6 @@ func (repo *BotRepository) RemoveBot(ctx context.Context, botID, userID int64) e
 	return nil
 }
 
-func (repo *BotRepository) AppendHistory(ctx context.Context, chatHistory *ChatHistory) error {
-	return repo.db.WithContext(ctx).Create(chatHistory).Error
-}
-
 // AppendHistoryForJob 携带 Fencing Token（jobID + nodeID + epoch）写入对话历史：
 // 在同一事务内锁定对应 bot_jobs 行并校验租约归属，防止假死旧节点苏醒后写穿 chat_history。
 // 若任务已非当前节点当前纪元持有，返回 (false, ErrJobLeaseLost)；
@@ -123,11 +119,6 @@ func (repo *BotRepository) AppendHistoryForJob(ctx context.Context, jobID int64,
 		return nil
 	})
 	return inserted, err
-}
-
-// DeleteHistory 回滚一条刚写入的历史（入队失败时用）。
-func (repo *BotRepository) DeleteHistory(ctx context.Context, id int64) error {
-	return repo.db.WithContext(ctx).Delete(&ChatHistory{}, id).Error
 }
 
 // GetContext 取上下文状态，没有就是零值（还没压过缩）。

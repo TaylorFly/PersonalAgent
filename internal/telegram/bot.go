@@ -114,7 +114,7 @@ func (b *Bot) Run(ctx context.Context) {
 
 // Notify 将指定 bot 的最终回复或错误推送到白名单 chat_id。
 func (b *Bot) Notify(ctx context.Context, botID int64, ev core.ChatEventVO) {
-	if b == nil || botID != b.botID || len(b.allowedIDs) == 0 {
+	if botID != b.botID || len(b.allowedIDs) == 0 {
 		return
 	}
 	var text string

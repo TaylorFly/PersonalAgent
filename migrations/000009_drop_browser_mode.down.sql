@@ -1,0 +1,1 @@
+ALTER TABLE bot_jobs ADD COLUMN mode VARCHAR(16) NOT NULL DEFAULT 'normal';

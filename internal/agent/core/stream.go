@@ -14,7 +14,7 @@ import (
 
 type EventType string
 
-// 事件类型就是 SSE 上的 type 字段，前端只认这四个值。
+// 事件类型对应 SSE 的 type 字段。预览通知仅实时发送。
 // 注意它们是「流事件」，不是消息的 role：tool_call 落库后 role 是 assistant。
 const (
 	EventToolCall   EventType = "tool_call"   // assistant 决定调工具
@@ -22,13 +22,15 @@ const (
 	EventAnswer     EventType = "answer"      // 最终回答
 	EventError      EventType = "error"
 
-	EventUser EventType = "user" // 用户
+	EventBrowserPreview EventType = "browser_preview"
+	EventUser           EventType = "user" // 用户
 )
 
 type ChatEvent struct {
 	Type  EventType
 	BotID int64
 
+	Browser    bool // 浏览器产生的事件，标记脱敏后的历史来源
 	Answer     string
 	ToolCall   openai.ChatCompletionMessageToolCallUnion
 	ToolName   string
@@ -37,6 +39,7 @@ type ChatEvent struct {
 }
 
 type ChatEventVO struct {
+	Browser bool      `json:"browser,omitempty"`
 	ID      int64     `json:"id,omitempty"`
 	Type    EventType `json:"type"`
 	BotID   int64     `json:"bot_id"`

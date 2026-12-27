@@ -17,12 +17,13 @@ import (
 )
 
 type BotHandler struct {
-	service *BotService
-	bus     *core.EventBus
+	browsing *Browsing
+	service  *BotService
+	bus      *core.EventBus
 }
 
-func NewBotHandler(service *BotService, bus *core.EventBus) *BotHandler {
-	return &BotHandler{service: service, bus: bus}
+func NewBotHandler(service *BotService, bus *core.EventBus, browsing *Browsing) *BotHandler {
+	return &BotHandler{service: service, bus: bus, browsing: browsing}
 }
 
 func (h *BotHandler) Create(c *gin.Context) {

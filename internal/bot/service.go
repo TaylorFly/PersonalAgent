@@ -74,7 +74,7 @@ func (sv *BotService) RemoveBot(ctx context.Context, userID, botID int64) error 
 // SendMessage 在同一事务内保存用户消息与待执行任务，随后异步唤醒归属节点。
 // 返回落库后的 chat_history.id；即使唤醒信号发送失败，任务也已持久化在数据库，兜底扫库会自动恢复执行。
 func (sv *BotService) SendMessage(ctx context.Context, userID, botID int64, prompt string) (int64, error) {
-	slog.Info("收到用户消息", "content", prompt, "botID", botID, "userID", userID)
+	slog.Info("收到用户消息", "botID", botID, "userID", userID)
 	row := ChatHistory{BotID: botID, Role: RoleUser, Source: SourceUser, Content: prompt}
 	job := BotJob{BotID: botID, UserID: userID, Source: SourceUser, Content: prompt, Status: JobStatusPending}
 	if err := sv.repo.CreateUserMessageAndJob(ctx, &row, &job, maxPendingJobsPerBot); err != nil {

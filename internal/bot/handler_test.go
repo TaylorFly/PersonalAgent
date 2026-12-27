@@ -103,7 +103,7 @@ func TestStreamBackfillsSendBeforeStreamAndDeduplicatesOverlap(t *testing.T) {
 	}
 
 	sv := NewBotService(store, &fakeWorkerQueue{}, nil)
-	h := NewBotHandler(sv, bus)
+	h := NewBotHandler(sv, bus, &Browsing{})
 	ts := httptest.NewServer(newTestBotRouter(h))
 	defer ts.Close()
 
@@ -168,7 +168,7 @@ func TestStreamSupportsLastEventIDHeader(t *testing.T) {
 	}
 
 	sv := NewBotService(store, &fakeWorkerQueue{}, nil)
-	h := NewBotHandler(sv, bus)
+	h := NewBotHandler(sv, bus, &Browsing{})
 	ts := httptest.NewServer(newTestBotRouter(h))
 	defer ts.Close()
 
@@ -205,7 +205,7 @@ func TestStreamWithoutCursorSkipsBackfillAndRejectsInvalidCursor(t *testing.T) {
 		},
 	}
 	sv := NewBotService(store, &fakeWorkerQueue{}, nil)
-	h := NewBotHandler(sv, bus)
+	h := NewBotHandler(sv, bus, &Browsing{})
 	ts := httptest.NewServer(newTestBotRouter(h))
 	defer ts.Close()
 
@@ -245,7 +245,7 @@ func TestStreamWithoutCursorSkipsBackfillAndRejectsInvalidCursor(t *testing.T) {
 func TestSendReturnsPersistedHistoryID(t *testing.T) {
 	store := &fakeServiceStore{}
 	sv := NewBotService(store, &fakeWorkerQueue{}, nil)
-	h := NewBotHandler(sv, core.NewEventBus(nil))
+	h := NewBotHandler(sv, core.NewEventBus(nil), &Browsing{})
 	r := newTestBotRouter(h)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/bot/5/send", strings.NewReader(`{"user_prompt":"hello"}`))

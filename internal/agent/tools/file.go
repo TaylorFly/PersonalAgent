@@ -13,7 +13,7 @@ import (
 
 // 文件工具全部在容器里执行（每条都是一次 docker exec），宿主机不碰任何文件。
 type FileTools struct {
-	box *sandbox.Docker
+	box commandRunner
 }
 
 const (
@@ -21,7 +21,7 @@ const (
 	maxWriteSize = 256 << 10 // 单次写入上限
 )
 
-func newFileTools(box *sandbox.Docker) *FileTools {
+func newFileTools(box commandRunner) *FileTools {
 	return &FileTools{box: box}
 }
 

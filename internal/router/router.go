@@ -18,6 +18,7 @@ type Deps struct {
 
 func NewRouter(deps *Deps) *gin.Engine {
 	r := gin.Default()
+	r.GET("/api/browser/control", deps.Bot.BrowserControl(deps.Manager))
 
 	user := r.Group("/api/user")
 
@@ -44,6 +45,7 @@ func NewRouter(deps *Deps) *gin.Engine {
 		{
 			owned.DELETE("/remove", deps.Bot.RemoveBot)
 			owned.GET("/history", deps.Bot.History)
+			owned.GET("/preview/:job/:epoch", deps.Bot.Preview)
 			owned.GET("/stream", deps.Bot.Stream) // 只订阅，不触发 agent
 			owned.POST("/send", deps.Bot.Send)
 			owned.POST("/stop", deps.Bot.Stop) // 如果当前对话还在继续，stop结束之

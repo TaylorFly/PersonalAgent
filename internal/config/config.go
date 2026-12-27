@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"gin-learn/internal/agent/browser"
+
 	"github.com/joho/godotenv"
 )
 
@@ -22,6 +24,7 @@ type Config struct {
 	OSS                OSSConfig
 	OpenAI             OpenAIConfig
 	Sandbox            SandboxConfig
+	Browser            browser.Config
 	Worker             WorkerConfig
 	TavilySearchAPIKey string
 	Telegram           TelegramConfig
@@ -88,6 +91,11 @@ func Load() (*Config, error) {
 		return v
 	}
 
+	idle, err := time.ParseDuration(envOr("BROWSER_IDLE_TIMEOUT", "60s"))
+	if err != nil {
+		return nil, fmt.Errorf("BROWSER_IDLE_TIMEOUT: %w", err)
+	}
+
 	cfg := &Config{
 		HTTPAddr:    envOr("HTTP_ADDR", ":8080"),
 		NodeID:      resolveNodeID(),
@@ -118,6 +126,14 @@ func Load() (*Config, error) {
 			Memory:    envOr("SANDBOX_MEMORY", "512m"),
 			CPUs:      envOr("SANDBOX_CPUS", "1"),
 			PidsLimit: envPositiveInt("SANDBOX_PIDS_LIMIT", 256),
+		},
+		Browser: browser.Config{
+			Locale:   envOr("BROWSER_LOCALE", ""),
+			Timezone: envOr("BROWSER_TIMEZONE", ""),
+			Limit:    envInt("BROWSER_LIMIT", 2),
+			Idle:     idle,
+			Image:    envOr("BROWSER_IMAGE", "gin-browser:dev"),
+			Seccomp:  envOr("BROWSER_SECCOMP", "browser-service/seccomp.json"),
 		},
 		Worker: WorkerConfig{
 			Concurrency: envPositiveInt("RUN_CONCURRENCY", 4),
