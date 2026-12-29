@@ -1,0 +1,5 @@
+ALTER TABLE browser_profiles
+  ADD COLUMN owner_job BIGINT NULL,
+  ADD COLUMN owner_epoch BIGINT NULL,
+  ADD COLUMN token VARBINARY(64) NULL,
+  ADD COLUMN manual_until DATETIME(3) NULL;

@@ -1,0 +1,1 @@
+ALTER TABLE bot_jobs DROP COLUMN mode;
