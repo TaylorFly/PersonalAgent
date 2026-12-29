@@ -107,7 +107,7 @@ func (a *Agent) compact(ctx context.Context, spec RunSpec, live []Prompt) ([]Pro
 	}
 
 	slog.Info("上下文压缩完成", "botID", spec.BotID, "messages", cut, "summaryChars", len([]rune(summary)), "tokensBefore", tokensOf(live), "duration", time.Since(started))
-	return messages(spec.Memory, summary, items[cut:], ""), nil
+	return spec.messages(summary, items[cut:], ""), nil
 }
 
 // summarize 把一段对话压成摘要。previous 非空时是"合并更新"，不是重写。
@@ -232,7 +232,7 @@ func Truncate(s string, limit int) string {
 // question 非空表示这是第一轮：最后一条历史就是刚才的提问，挪到尾部，
 // 这样前面整段是可缓存的纯追加前缀。question 为空表示压缩后重建，
 // 顺序必须原样保留（工具调用和它的结果不能插进别的东西）。
-func messages(mem MemorySnapshot, summary string, items []Item, question string) []Prompt {
+func (spec RunSpec) messages(summary string, items []Item, question string) []Prompt {
 	prompts := []Prompt{openai.SystemMessage(SystemPrompt)}
 
 	// 被压掉的那段用一份摘要顶上，位置必须和它替代的内容一致
@@ -250,8 +250,12 @@ func messages(mem MemorySnapshot, summary string, items []Item, question string)
 		}
 	}
 
-	if block := BuildMemoryBlock(mem); block != "" {
+	if block := BuildMemoryBlock(spec.Memory); block != "" {
 		prompts = append(prompts, openai.SystemMessage(block))
+	}
+
+	if spec.Instructions != "" {
+		prompts = append(prompts, openai.SystemMessage(spec.Instructions))
 	}
 
 	// 当前时间每分钟都变，放尾部：塞进缓存前缀里等于每轮都让缓存失效

@@ -30,8 +30,9 @@ type Emit func(core.ChatEvent)
 //   - Store：历史从库里现取，按摘要 + 水位线拼装，每步之前可以压缩（正常对话）
 //   - Prompts：直接用现成的消息，不压缩（整理记忆这种一次性任务）
 type RunSpec struct {
-	BotID int64
-	Reg   *tools.Registry
+	BotID        int64
+	Reg          *tools.Registry
+	Instructions string // 本轮工具说明，随对话上下文一起重建，不写入历史
 
 	Store    Store          // 历史来源，可为 nil
 	Memory   MemorySnapshot // 用户级记忆快照，跨会话共享
@@ -85,7 +86,7 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 		if err != nil {
 			return fail(emit, err, botID)
 		}
-		prompts = messages(runSpec.Memory, summary, items, runSpec.Question)
+		prompts = runSpec.messages(summary, items, runSpec.Question)
 	}
 
 	for step := range maxSteps {
