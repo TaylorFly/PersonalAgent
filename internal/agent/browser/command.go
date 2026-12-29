@@ -68,10 +68,11 @@ type command struct {
 
 // response 是浏览器服务的命令结果。Error 表示操作失败，Warning 表示操作可继续但有提示。
 type response struct {
-	Warning string          `json:"warning"`
-	Origin  string          `json:"origin"`
-	State   json.RawMessage `json:"state"`
-	Text    string          `json:"text"`
-	Image   []byte          `json:"image"`
-	Error   string          `json:"error"`
+	Warning     string          `json:"warning"`
+	Origin      string          `json:"origin"`
+	State       json.RawMessage `json:"state"`
+	Text        string          `json:"text"`
+	Image       []byte          `json:"image"`
+	MarkedImage string          `json:"markedImage"`
+	Error       string          `json:"error"`
 }

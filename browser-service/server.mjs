@@ -94,18 +94,17 @@ async function snapshot(s, readOnly = false) {
     const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT)
     const range = document.createRange()
     let text = ''
-    const end = performance.now() + 250
-    while (walker.nextNode() && text.length < 3000 && performance.now() < end) {
+    while (walker.nextNode()) {
       const node = walker.currentNode
       if (!node.textContent.trim() || !node.parentElement.checkVisibility({ visibilityProperty: true })) continue
       if (readOnly && (node.parentElement.isContentEditable || node.parentElement.closest('input,textarea,select'))) continue
       range.selectNodeContents(node)
-      if (visible(range.getBoundingClientRect())) text += node.textContent.trim().slice(0, 3000) + ' '
+      if (visible(range.getBoundingClientRect())) text += node.textContent.trim() + ' '
     }
-    return { title: document.title.slice(0, 160), text, end: scrollY + innerHeight >= document.documentElement.scrollHeight - 1 }
+    return { title: document.title, text, end: scrollY + innerHeight >= document.documentElement.scrollHeight - 1 }
   }, readOnly)
   if (readOnly) return { text: [clean(page.url()), view.title, view.text].join('\n') }
-  const elements = await controls(s)
+  const { text: elements, markedImage } = await controls(s)
   let image
   if (Date.now() - s.lastShot >= 1000) {
     s.lastShot = Date.now()
@@ -113,8 +112,8 @@ async function snapshot(s, readOnly = false) {
     if (shot && shot.length <= 200 * 1024) image = shot.toString('base64')
   }
   const text = [clean(page.url()), s.status >= 400 ? `HTTP_${s.status} ${view.title}` : view.title, view.end ? '页尾' : '可向下滚动',
-    elements, view.text.slice(0, 2200)].join('\n')
-  return { text, image }
+    elements, view.text].join('\n')
+  return { text, image, markedImage }
 }
 
 async function action(msg) {

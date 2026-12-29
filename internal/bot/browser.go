@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -171,7 +172,7 @@ func (w *Worker) registerBrowser(ctx context.Context, job *BotJob, reg *tools.Re
 	key := frameKey(job.BotID, job.ID, job.Epoch)
 	seq := 0
 	var owned *livePage
-	tools.RegisterBrowser(reg, func(call context.Context, op browser.Action, value, ref string) (string, error) {
+	tools.RegisterBrowser(reg, func(call context.Context, op browser.Action, value, ref string) (tools.Result, error) {
 		page := b.lockPage(owner)
 		defer page.Unlock()
 		// 等待页面锁期间，Worker 可能已取消任务。
@@ -179,30 +180,31 @@ func (w *Worker) registerBrowser(ctx context.Context, job *BotJob, reg *tools.Re
 			if page.tab == nil {
 				b.retirePage(owner, page)
 			}
-			return "", err
+			return tools.Result{}, err
 		}
 		switch {
 		case page.mode == manualPage:
 			if op != browser.ActionSnapshot {
-				return "", errors.New("用户正在接管，只能用 browser_snapshot 查看页面。操作前请用户点击“完成并交还”")
+				return tools.Result{}, errors.New("用户正在接管，只能用 browser_snapshot 查看页面。操作前请用户点击“完成并交还”")
 			}
 			page.idle.Reset(browserIdleTimeout)
-			return page.tab.ReadPage(call)
+			text, err := page.tab.ReadPage(call)
+			return tools.Result{Text: text}, err
 		case page.mode == sharedPage:
 			page.idle.Reset(browserIdleTimeout)
 			if op == browser.ActionClose {
 				if err := page.tab.Close(); err != nil {
-					return "", err
+					return tools.Result{}, err
 				}
-				return "共享页面已关闭", nil
+				return tools.Result{Text: "共享页面已关闭"}, nil
 			}
 		case page.tab == nil:
 			if op != browser.ActionOpen {
 				b.retirePage(owner, page)
 				if op == browser.ActionClose {
-					return "页面已释放", nil
+					return tools.Result{Text: "页面已释放"}, nil
 				}
-				return "", errors.New("请先调用 browser_open")
+				return tools.Result{}, errors.New("请先调用 browser_open")
 			}
 			tab, err := b.newTab(call, job.UserID, func(image []byte) {
 				if page.mode != jobPage {
@@ -219,14 +221,20 @@ func (w *Worker) registerBrowser(ctx context.Context, job *BotJob, reg *tools.Re
 			})
 			if err != nil {
 				b.retirePage(owner, page)
-				return "", err
+				return tools.Result{}, err
 			}
 			page.tab = tab
 			owned = page
 		case page != owned:
-			return "", browser.ErrBusy
+			return tools.Result{}, browser.ErrBusy
 		}
-		result, err := page.tab.Do(call, op, value, ref)
+		slog.Info("page.Do.Paramters", "ref", ref, "op", op, "value", value)
+		snapshot, err := page.tab.Do(call, op, value, ref)
+		slog.Info("page.Do.Result", "content", snapshot.Text)
+		result := tools.Result{Text: snapshot.Text}
+		if snapshot.MarkedImage != "" {
+			result.ImageURL = "data:image/jpeg;base64," + snapshot.MarkedImage
+		}
 		if op == browser.ActionClose {
 			page.tab = nil
 			b.retirePage(owner, page)

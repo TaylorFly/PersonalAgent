@@ -1,8 +1,12 @@
 package browser
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -108,6 +112,33 @@ func fixtureSite(t *testing.T, w http.ResponseWriter, r *http.Request) {
 		}
 	case "/next":
 		data = "<h1>Page two</h1>"
+	case "/editor":
+		data = `<div role="tab">Code</div>
+            <div contenteditable="true" aria-label="Editor" style="position:absolute;top:100px;left:20px;width:400px;height:200px;border:1px solid"
+                oninput="document.title=this.innerText">template</div>
+            <input type="date" oninput="document.title=this.value">`
+	case "/custom-editor":
+		data = `<div style="cursor:text" aria-label="Draft">delete old code</div>
+		<textarea style="position:absolute;left:-1000px">original</textarea>
+		<div role="textbox" onclick="document.querySelector('input').focus()">Protected</div>
+		<input type="password" style="position:absolute;left:-1000px">
+		<script>
+		  const display = document.querySelector('div')
+		  const input = document.querySelector('textarea')
+		  display.onclick = () => input.focus()
+		  input.onpaste = event => {
+		    event.preventDefault()
+		    const code = event.clipboardData.getData('text/plain')
+		    if (input.selectionStart === 0 && input.selectionEnd === input.value.length)
+		      requestAnimationFrame(() => display.textContent = code)
+		  }
+		  input.oninput = () => document.title = 'unexpected duplicate input'
+		</script>`
+	case "/many-controls":
+		data = `<style>body{display:grid;grid-template-columns:repeat(8,1fr)}
+			button,textarea{min-width:0;height:24px}</style>` +
+			strings.Repeat(`<button type="button" aria-label="Toolbar action">x</button>`, 64) +
+			`<textarea aria-label="Editor" oninput="document.title=this.value"></textarea>`
 	}
 	_, _ = io.WriteString(w, data)
 }
@@ -151,7 +182,11 @@ func TestChromium(t *testing.T) {
 		defer b.Close()
 		run := func(op Action, val, expect string, ref ...string) {
 			t.Helper()
-			text, e := b.Do(ctx, op, val, strings.Join(ref, ""))
+			snapshot, e := b.Do(ctx, op, val, strings.Join(ref, ""))
+			text := snapshot.Text
+			if op != ActionClose && snapshot.MarkedImage == "" {
+				t.Fatalf("%s missing marked image: %v", op, e)
+			}
 			if e != nil || !strings.Contains(text, expect) || strings.Contains(text, "private") || strings.Contains(text, "persisted-record") {
 				t.Fatalf("%s expected %q: %v %s", op, expect, e, text)
 			}
@@ -214,7 +249,8 @@ func TestChromium(t *testing.T) {
 				t.Fatal("missing embedded frame", err)
 			}
 			for _, op := range []Action{ActionOpen, ActionSnapshot} {
-				text, err := b.Do(ctx, op, origin+"/denied", "")
+				snapshot, err := b.Do(ctx, op, origin+"/denied", "")
+				text := snapshot.Text
 				if err == nil || !strings.Contains(err.Error(), "HTTP_403") || text != "" {
 					t.Fatalf("failed navigation %s: %q %v", op, text, err)
 				}
@@ -254,6 +290,42 @@ func TestChromium(t *testing.T) {
 		}
 		run(ActionFollow, "", "Page two", "v3:e1")
 		run(ActionOpen, other+"/check", "anonymous")
+		if i == 0 {
+			// The editor follows both the former 40-control and 1500-character cutoffs.
+			run(ActionOpen, origin+"/many-controls", "[v6:e65] textarea Editor")
+			run(ActionFill, "editor updated", "editor updated", "v6:e65")
+			snapshot, err := b.Do(ctx, ActionOpen, origin+"/editor", "")
+			if err != nil || !strings.Contains(snapshot.Text, "[v8:e2] contenteditable Editor") {
+				t.Fatal(err, snapshot.Text)
+			}
+			data, err := base64.StdEncoding.DecodeString(snapshot.MarkedImage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := jpeg.Decode(bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The editor mark sits just above its top-left corner (20, 100).
+			r, g, blue, _ := img.At(22, 84).RGBA()
+			if r <= g || r <= blue {
+				t.Fatal("missing editor mark", r, g, blue)
+			}
+			if _, err := b.Do(ctx, ActionFill, "wrong target", "v8:e1"); err == nil || !strings.Contains(err.Error(), "NOT_EDITABLE") {
+				t.Fatal("tab mistaken for editable control", err)
+			}
+			run(ActionFill, "edited content", "edited content", "v8:e2")
+			run(ActionFill, "2026-12-29", "2026-12-29", "v9:e3")
+			run(ActionOpen, origin+"/custom-editor", "[v11:e1] textbox Draft")
+			code := "int main() {\n    return 0; // 中文\n}"
+			snapshot, err = b.Do(ctx, ActionFill, code, "v11:e1")
+			if err != nil || !strings.Contains(snapshot.Text, code) || strings.Contains(snapshot.Text, "unexpected duplicate input") {
+				t.Fatal("custom editor must receive a single paste", err, snapshot.Text)
+			}
+			if _, err := b.Do(ctx, ActionFill, "wrong target", "v12:e2"); !errors.Is(err, ErrUserRequired) {
+				t.Fatal("sensitive focus target should require user control", err)
+			}
+		}
 		dir := b.page.session.container.(*container).dir
 		if err := b.Close(); err != nil {
 			t.Fatal(err)
@@ -320,21 +392,21 @@ func TestChromiumSharedTabs(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	fast, stop := context.WithTimeout(ctx, 5*time.Second)
-	text, err := b.Do(fast, ActionOpen, site.URL+"/check", "")
+	snapshot, err := b.Do(fast, ActionOpen, site.URL+"/check", "")
 	stop()
 	close(unblock)
-	if err != nil || !strings.Contains(text, "signed-in") {
-		t.Fatal("second tab blocked or missing login", err, text)
+	if err != nil || !strings.Contains(snapshot.Text, "signed-in") {
+		t.Fatal("second tab blocked or missing login", err, snapshot.Text)
 	}
 	if err := <-slow; err != nil {
 		t.Fatal(err)
 	}
-	if text, err := a.Do(ctx, ActionSnapshot, "", ""); err != nil || !strings.Contains(text, "slow page") {
-		t.Fatal("first tab navigated away", err, text)
+	if snapshot, err := a.Do(ctx, ActionSnapshot, "", ""); err != nil || !strings.Contains(snapshot.Text, "slow page") {
+		t.Fatal("first tab navigated away", err, snapshot.Text)
 	}
 	a.Close()
-	if text, err := b.Do(ctx, ActionFollow, "", "v1:e1"); err != nil || !strings.Contains(text, "Page two") {
-		t.Fatal("lost second tab's refs", err, text)
+	if snapshot, err := b.Do(ctx, ActionFollow, "", "v1:e1"); err != nil || !strings.Contains(snapshot.Text, "Page two") {
+		t.Fatal("lost second tab's refs", err, snapshot.Text)
 	}
 	if _, err := b.Do(ctx, ActionOpen, site.URL+"/logout", ""); err != nil {
 		t.Fatal(err)

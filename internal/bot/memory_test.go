@@ -99,21 +99,21 @@ func TestMemoryToolsCrossSessionShareAndTenantIsolation(t *testing.T) {
 
 	// 用户 10 在会话 A 中写入 USER / MEMORY / SOUL
 	out, err := regU10.Run(ctx, "add_memory", json.RawMessage(`{"kind":"user","content":"用户主力语言是 Go"}`))
-	if err != nil || !strings.Contains(out, "#1") {
+	if err != nil || !strings.Contains(out.Text, "#1") {
 		t.Fatalf("add_memory(user) 失败: out=%q err=%v", out, err)
 	}
 	out, err = regU10.Run(ctx, "add_memory", json.RawMessage(`{"kind":"memory","content":"项目使用 MySQL 8 和 Redis"}`))
-	if err != nil || !strings.Contains(out, "#2") {
+	if err != nil || !strings.Contains(out.Text, "#2") {
 		t.Fatalf("add_memory(memory) 失败: out=%q err=%v", out, err)
 	}
 	// 重复内容去重
 	out, err = regU10.Run(ctx, "add_memory", json.RawMessage(`{"kind":"user","content":"  用户主力语言是 Go  "}`))
-	if err != nil || !strings.Contains(out, "已存在相同记忆 #1") {
+	if err != nil || !strings.Contains(out.Text, "已存在相同记忆 #1") {
 		t.Fatalf("重复记忆应去重，得到 out=%q err=%v", out, err)
 	}
 
 	out, err = regU10.Run(ctx, "update_soul", json.RawMessage(`{"content":"保持极简与技术导向"}`))
-	if err != nil || !strings.Contains(out, "SOUL") {
+	if err != nil || !strings.Contains(out.Text, "SOUL") {
 		t.Fatalf("update_soul 失败: out=%q err=%v", out, err)
 	}
 	// 不能用 delete_memory 误删 SOUL 记录 (#3)

@@ -10,9 +10,9 @@ import (
 func TestRegisterBrowser(t *testing.T) {
 	r := NewRegistry()
 	var called browser.Action
-	RegisterBrowser(r, func(_ context.Context, action browser.Action, _, _ string) (string, error) {
+	RegisterBrowser(r, func(_ context.Context, action browser.Action, _, _ string) (Result, error) {
 		called = action
-		return "", nil
+		return Result{}, nil
 	})
 	if len(r.ToolDefinitions()) != 11 {
 		t.Fatal("unexpected tools")

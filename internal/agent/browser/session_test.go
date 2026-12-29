@@ -194,8 +194,8 @@ func TestDropFailure(t *testing.T) {
 			m.newInstance = func() instance { return tc.instance }
 			ctx := t.Context()
 			a, b := openTestTab(t, m, ctx), openTestTab(t, m, ctx)
-			if text, err := a.Do(ctx, ActionClose, "", ""); err == nil || text != "" {
-				t.Fatalf("false success on drop failure: %q, %v", text, err)
+			if snapshot, err := a.Do(ctx, ActionClose, "", ""); err == nil || snapshot.Text != "" {
+				t.Fatalf("false success on drop failure: %q, %v", snapshot.Text, err)
 			}
 			if a.Active() || !b.Active() {
 				t.Fatal("failed drop must detach only its own tab")

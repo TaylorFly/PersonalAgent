@@ -158,7 +158,11 @@ func TestBrowserControlMySQL(t *testing.T) {
 		reg := tools.NewRegistry()
 		_, release := worker.registerBrowser(ctx, &job, reg)
 		defer release()
-		text, err := reg.Run(ctx, "browser_snapshot", nil)
+		result, err := reg.Run(ctx, "browser_snapshot", nil)
+		text := result.Text
+		if result.ImageURL != "" {
+			t.Fatal("manual snapshot leaked an image")
+		}
 		check(err)
 		if !strings.Contains(text, "剩余流量 7.5 GB") || strings.Contains(text, "private-") {
 			t.Fatal("expected only visible dashboard text", text)
@@ -215,9 +219,12 @@ func TestBrowserControlMySQL(t *testing.T) {
 	_, release := worker.registerBrowser(ctx, &job, reg)
 	run := func(name, args string) string {
 		t.Helper()
-		text, err := reg.Run(ctx, "browser_"+name, []byte(args))
+		result, err := reg.Run(ctx, "browser_"+name, []byte(args))
 		check(err)
-		return text
+		if name != "close" && !strings.HasPrefix(result.ImageURL, "data:image/jpeg;base64,") {
+			t.Fatal("missing marked image", name)
+		}
+		return result.Text
 	}
 	ref := func(text, label string) string {
 		t.Helper()

@@ -86,7 +86,8 @@ func TestBrowserWithoutPageOnlyOpenCanCreateTab(t *testing.T) {
 	_, release := w.registerBrowser(t.Context(), &job, reg)
 	defer release()
 	for _, name := range []string{"browser_snapshot", "browser_close", "browser_back"} {
-		text, err := reg.Run(t.Context(), name, nil)
+		result, err := reg.Run(t.Context(), name, nil)
+		text := result.Text
 		if name == "browser_close" {
 			if err != nil || text != "页面已释放" {
 				t.Fatalf("close without a tab: %q, %v", text, err)
