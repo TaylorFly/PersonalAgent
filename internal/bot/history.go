@@ -47,6 +47,7 @@ func displayPayload(ev core.ChatEvent) string {
 }
 
 type assistantToolCallsPayload struct {
+	Browser   bool `json:"browser"`
 	ToolCalls []struct {
 		ID       string `json:"id"`
 		Function struct {
@@ -76,7 +77,7 @@ func rowToVO(row ChatHistory) (*core.ChatEventVO, error) {
 	case RoleUser:
 		vo = &core.ChatEventVO{Type: core.EventUser, Payload: truncatePayload(row.Content)}
 	case RoleTool:
-		vo = &core.ChatEventVO{Type: core.EventToolResult, Payload: truncatePayload(row.Content)}
+		vo = &core.ChatEventVO{Type: core.EventToolResult, Browser: isBrowserRow(row), Payload: truncatePayload(row.Content)}
 	case RoleAssistant:
 		payload, err := parseAssistantToolCalls(row)
 		if err != nil {
@@ -91,6 +92,7 @@ func rowToVO(row ChatHistory) (*core.ChatEventVO, error) {
 				Payload: truncatePayload(first.Function.Name + ": " + first.Function.Arguments),
 			}
 		}
+		vo.Browser = payload.Browser
 	default:
 		return nil, fmt.Errorf("未知的消息角色 %q（id=%d）", row.Role, row.ID)
 	}

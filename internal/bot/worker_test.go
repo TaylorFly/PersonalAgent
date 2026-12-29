@@ -12,6 +12,29 @@ import (
 	"gin-learn/internal/agent/queue"
 )
 
+func TestIsBrowserToolEvent(t *testing.T) {
+	call := core.ChatEvent{Type: core.EventToolCall}
+	call.ToolCall.Function.Name = "browser_open"
+	ordinary := core.ChatEvent{Type: core.EventToolCall}
+	ordinary.ToolCall.Function.Name = "read_file"
+
+	for _, tc := range []struct {
+		event core.ChatEvent
+		want  bool
+	}{
+		{call, true},
+		{ordinary, false},
+		{core.ChatEvent{Type: core.EventToolResult, ToolName: "browser_snapshot"}, true},
+		{core.ChatEvent{Type: core.EventToolResult, ToolName: "read_file"}, false},
+		{core.ChatEvent{Type: core.EventAnswer, ToolName: "browser_open"}, false},
+		{core.ChatEvent{Type: core.EventError, ToolName: "browser_open"}, false},
+	} {
+		if got := isBrowserToolEvent(tc.event); got != tc.want {
+			t.Errorf("%s (%q, %q): got %t, want %t", tc.event.Type, tc.event.ToolCall.Function.Name, tc.event.ToolName, got, tc.want)
+		}
+	}
+}
+
 type fakeWorkerStore struct {
 	claimFn       func(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error)
 	renewFn       func(ctx context.Context, jobID int64, nodeID string, epoch int64, leaseUntil time.Time) (bool, error)

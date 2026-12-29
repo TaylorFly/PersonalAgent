@@ -59,6 +59,7 @@ type EventNotifier interface {
 
 // Worker 负责唤醒消费、数据库任务抢占与租约续约、兜底扫库恢复、沙箱获取与休眠以及 Agent 执行。
 type Worker struct {
+	browsing    *Browsing
 	repo        workerStore
 	agent       *agent.Agent
 	bus         *core.EventBus
@@ -85,8 +86,10 @@ func NewWorker(
 	bus *core.EventBus,
 	dispatcher *queue.Dispatcher,
 	sandboxes *sandbox.Manager,
+	browsing *Browsing,
 	coord botCoordinator,
 	tavilyKey string,
+	notifier EventNotifier,
 	concurrency int,
 	idleTimeout time.Duration,
 ) *Worker {
@@ -96,8 +99,10 @@ func NewWorker(
 		bus:                bus,
 		queue:              dispatcher,
 		sandboxes:          sandboxes,
+		browsing:           browsing,
 		coord:              coord,
 		tavilyKey:          tavilyKey,
+		notifier:           notifier,
 		concurrency:        concurrency,
 		idleTimeout:        idleTimeout,
 		leaseTTL:           defaultJobLeaseTTL,
@@ -108,11 +113,6 @@ func NewWorker(
 		stalePendingGrace:  defaultStalePendingGrace,
 	}
 	return w
-}
-
-// SetNotifier 注册可选的外部渠道通知器（如 Telegram Bot），仅在当前执行节点推送最终回复或错误。
-func (w *Worker) SetNotifier(n EventNotifier) {
-	w.notifier = n
 }
 
 // Run 启动节点唤醒调度器与数据库兜底扫库协程；单个 bot 空闲超时后回调 HibernateBot 归档休眠。
@@ -359,13 +359,22 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 		return box, nil
 	})
 	registerRemind(w.repo, job.BotID, reg)
+	var instructions string
+	browsed := false
+	userTask := job.Source == SourceUser && job.UserID > 0
+	if userTask {
+		sidebar, release := w.registerBrowser(ctx, job, reg) // 注册浏览器工具
+		defer release()
+		instructions = agent.BrowserCapabilities() + sidebar
+	}
 	tools.RegisterTavily(reg, w.tavilyKey)
 
 	runErr := w.agent.Run(ctx, agent.RunSpec{
-		BotID:    job.BotID,
-		Reg:      reg,
-		Memory:   loadMemorySnapshot(ctx, w.repo, userID),
-		Question: job.Content,
+		Instructions: instructions,
+		BotID:        job.BotID,
+		Reg:          reg,
+		Memory:       loadMemorySnapshot(ctx, w.repo, userID),
+		Question:     job.Content,
 		Store: historyStore{
 			repo:        w.repo,
 			botID:       job.BotID,
@@ -374,12 +383,20 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 			epoch:       job.Epoch,
 			onLeaseLost: onLeaseLost,
 		},
-	}, func(ce core.ChatEvent) {
+	}, func(ce core.ChatEvent) { //Emit
 		if leaseLost != nil && leaseLost.Load() {
 			return
 		}
 		if ce.Type == core.EventError && ctx.Err() != nil {
 			ce = core.NewError(errors.New("已停止"), job.BotID)
+		}
+		if userTask {
+			if isBrowserToolEvent(ce) {
+				ce = browserEvent(ce)
+				browsed = true
+			} else if ce.Type == core.EventAnswer {
+				ce.Browser = browsed
+			}
 		}
 		w.publish(ctx, job, ce, leaseLost, onLeaseLost)
 	})
@@ -396,8 +413,8 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 		logger.Info("bot 对话完成", "duration", time.Since(started))
 	}
 
-	// 对话结束后整理用户级长期记忆：仅注入宿主侧记忆工具，不进入沙箱，也不在租约失效或取消后写入。
-	if ctx.Err() == nil && (leaseLost == nil || !leaseLost.Load()) && userID > 0 {
+	// 对话结束后整理用户级长期记忆：仅注入宿主侧记忆工具，不进入沙箱，也不在租约失效或取消后写入。如果本轮调用过浏览器工具，则不写入，以免污染
+	if !browsed && ctx.Err() == nil && (leaseLost == nil || !leaseLost.Load()) && userID > 0 {
 		memSnap := loadMemorySnapshot(ctx, w.repo, userID)
 		memReg := newMemoryRegistry(w.repo, userID)
 		if err := w.agent.RefineMemory(ctx, memReg, job.BotID, memSnap, w.transcript(ctx, job.BotID)); err != nil {
@@ -410,6 +427,17 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 	}
 	logger.Debug("bot 任务执行结束", "duration", time.Since(started))
 	return runErr
+}
+
+func isBrowserToolEvent(ce core.ChatEvent) bool {
+	switch ce.Type {
+	case core.EventToolCall:
+		return strings.HasPrefix(ce.ToolCall.Function.Name, "browser_")
+	case core.EventToolResult:
+		return strings.HasPrefix(ce.ToolName, "browser_")
+	default:
+		return false
+	}
 }
 
 // HibernateBot 在会话空闲超时后触发：销毁容器、打包上传 OSS、清理本地目录并释放节点映射。
@@ -428,9 +456,7 @@ func (w *Worker) HibernateBot(botID int64) {
 }
 
 func (w *Worker) emitBus(vo core.ChatEventVO) {
-	if w.bus != nil {
-		w.bus.Publish(vo.BotID, vo)
-	}
+	w.bus.Publish(vo.BotID, vo)
 }
 
 // publish 把一次 agent 事件落进 chat_history（携带 Fencing Token）后再推给前端。
@@ -446,6 +472,7 @@ func (w *Worker) publish(ctx context.Context, job *BotJob, ev core.ChatEvent, le
 		chatHistory.Source = job.Source
 	}
 	vo := core.ChatEventVO{
+		Browser: ev.Browser,
 		Type:    ev.Type,
 		BotID:   ev.BotID,
 		Source:  chatHistory.Source,
@@ -455,23 +482,19 @@ func (w *Worker) publish(ctx context.Context, job *BotJob, ev core.ChatEvent, le
 
 	// EventError不需要写DB
 	needPersist := true
+	fields := map[string]any{}
 	switch ev.Type {
 	case core.EventToolCall:
 		chatHistory.Role = RoleAssistant
 		// 只保留 OpenAI 认的四个键：直接 Marshal ev.ToolCall 会多带 custom/JSON 等字段，回传时可能被拒
-		payload, err := json.Marshal(map[string]any{"tool_calls": []any{map[string]any{
+		fields["tool_calls"] = []any{map[string]any{
 			"id":   ev.ToolCall.ID,
 			"type": ev.ToolCall.Type,
 			"function": map[string]string{
 				"name":      ev.ToolCall.Function.Name,
 				"arguments": ev.ToolCall.Function.Arguments,
 			},
-		}}})
-		if err != nil {
-			slog.Error("序列化工具调用失败", "botID", botID, "toolCallID", ev.ToolCall.ID, "err", err)
-			return
-		}
-		chatHistory.Payload = payload
+		}}
 	case core.EventToolResult:
 		content, callID := core.ToolResultOf(ev.ToolResult)
 		if callID == "" {
@@ -480,9 +503,7 @@ func (w *Worker) publish(ctx context.Context, job *BotJob, ev core.ChatEvent, le
 		}
 		chatHistory.Role = RoleTool
 		chatHistory.Content = content
-		if payload, err := json.Marshal(map[string]string{"tool_call_id": callID}); err == nil {
-			chatHistory.Payload = payload
-		}
+		fields["tool_call_id"] = callID
 	case core.EventAnswer:
 		chatHistory.Role = RoleAssistant
 		chatHistory.Content = ev.Answer
@@ -491,6 +512,17 @@ func (w *Worker) publish(ctx context.Context, job *BotJob, ev core.ChatEvent, le
 	}
 
 	if needPersist && job != nil {
+		if ev.Browser {
+			fields["browser"] = true
+		}
+		if len(fields) > 0 {
+			payload, err := json.Marshal(fields)
+			if err != nil {
+				slog.Error("序列化对话事件失败", "botID", botID, "err", err)
+				return
+			}
+			chatHistory.Payload = payload
+		}
 		inserted, err := w.repo.AppendHistoryForJob(ctx, job.ID, w.coord.NodeID(), job.Epoch, &chatHistory)
 		if errors.Is(err, ErrJobLeaseLost) {
 			slog.Warn("写入对话历史时任务租约已失效，放弃落库与推送并中止执行", "jobID", job.ID, "botID", botID, "epoch", job.Epoch, "eventType", ev.Type)
@@ -540,7 +572,7 @@ func (w *Worker) transcript(ctx context.Context, botID int64) string {
 	}
 	var b strings.Builder
 	for _, row := range rows {
-		if row.Role == RoleSystem || strings.TrimSpace(row.Content) == "" {
+		if isBrowserRow(row) || row.Role == RoleSystem || strings.TrimSpace(row.Content) == "" {
 			continue
 		}
 		fmt.Fprintf(&b, "%s: %s\n", row.Role, truncate(row.Content, 500))
