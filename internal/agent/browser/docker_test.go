@@ -1,0 +1,345 @@
+package browser
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+type fixtureProfile struct {
+	state        json.RawMessage
+	loads, saves int
+}
+
+func (p *fixtureProfile) Load(context.Context) (json.RawMessage, error) {
+	p.loads++
+	return p.state, nil
+}
+func (p *fixtureProfile) Save(_ context.Context, data json.RawMessage) error {
+	p.saves++
+	p.state = data
+	return nil
+}
+
+func fixtureSite(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	data := "anonymous"
+	switch r.URL.Path {
+	case "/challenge":
+		w.WriteHeader(403)
+		data = `<title>Verify</title><iframe src="/embedded"></iframe>`
+	case "/embedded":
+		data = `<script>parent.localStorage.embedded = 'frame-loaded'</script>`
+	case "/denied":
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(403)
+		return
+	case "/headers":
+		if strings.Contains(r.UserAgent(), " Chrome/") && r.Referer() == "http://"+r.Host+"/form" {
+			data = "browser headers received"
+		}
+	case "/redirect", "/authenticate":
+		if r.URL.Path == "/authenticate" && (r.Method != "POST" || r.FormValue("pass") != "test-secret") {
+			t.Error("missing login form")
+		}
+		w.Header().Add("Set-Cookie", "sid=private; HttpOnly; Path=/")
+		w.Header().Add("Set-Cookie", "theme=dark; Path=/")
+		http.Redirect(w, r, "/check", 302)
+		return
+	case "/check":
+		if r.Header.Get("Cookie") != "" {
+			data = "unexpected cookies"
+			sid, _ := r.Cookie("sid")
+			theme, _ := r.Cookie("theme")
+			if sid != nil && sid.Value == "private" && theme != nil && theme.Value == "dark" {
+				data = `signed-in <h1>Page one</h1><a href='/next'>Next</a><div style='height:850px'></div><p>Bottom</p>`
+			}
+		}
+	case "/logout":
+		w.Header().Add("Set-Cookie", "sid=; Path=/; Max-Age=0")
+		w.Header().Add("Set-Cookie", "theme=; Path=/; Max-Age=0")
+		data = "logged out"
+	case "/cors":
+		data = `<button style="width:200px;height:50px" onclick="login()">sign in</button>
+		<script>
+		async function login() {
+		  const api = 'http://localhost:'+location.port+'/'
+		  const opts = {method:'POST', headers:{'X-Login':'demo'}, body:'test'}
+		  try { await fetch(api+'rejected',opts) } catch { localStorage.preflight = 'blocked-write' }
+		  const result = await fetch(api+'session',opts)
+		  localStorage.login = await result.text()
+		  try { await fetch(api+'no-cors') } catch { localStorage.permission = 'blocked-read' }
+		}
+		</script>`
+	case "/rejected":
+		if r.Method != "OPTIONS" {
+			t.Error("POST reached the site despite a rejected preflight")
+		}
+	case "/session":
+		origin := "http://" + strings.Replace(r.Host, "localhost", "127.0.0.1", 1)
+		if r.Header.Get("Origin") != origin {
+			t.Error("missing origin")
+		}
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Headers", "X-Login")
+		w.Header().Set("Access-Control-Allow-Methods", "POST")
+		if r.Method == "POST" && r.Header.Get("X-Login") == "demo" {
+			data = "login-ok"
+		}
+	case "/login":
+		data = `<form method=post action="/authenticate" style="margin:0"><input name="pass" type="password" style="width:200px;height:50px"><button>Login</button></form>`
+	case "/form":
+		data = `<input placeholder="query" onkeydown="if(event.key==='Enter') document.title='searched'">
+		<select><option>one</option><option>two</option></select>
+		<button onclick="document.title=document.querySelector('input').value+' '+document.querySelector('select').value">Go</button>
+		<input type=password><form method=post><button>Save</button></form>
+		<div style="cursor:pointer" onclick="location.href='/headers'">立即登录</div>
+		<script>fetch('/init', {method:'POST'}).then(r=>r.text()).then(text=>document.body.append(text))</script>`
+	case "/init":
+		if r.Method == http.MethodPost {
+			data = "loaded"
+		}
+	case "/next":
+		data = "<h1>Page two</h1>"
+	}
+	_, _ = io.WriteString(w, data)
+}
+
+func TestChromium(t *testing.T) {
+	if os.Getenv("BROWSER_INTEGRATION") != "1" {
+		t.Skip("run make browser-test to test Chromium in Docker")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fixtureSite(t, w, r)
+	}))
+	defer server.Close()
+	origin := server.URL
+	other := strings.Replace(origin, "127.0.0.1", "localhost", 1)
+	ctx := t.Context()
+	// 部署时工作目录可能只有 Go 可执行文件，不能依赖源码目录里的策略文件。
+	t.Chdir(t.TempDir())
+	m, err := NewManager(ctx, "fixture-"+strconv.Itoa(os.Getpid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	// Include a large multi-byte value and an IndexedDB record from a prior context.
+	marker := strings.Repeat("已登录", 10000)
+	primary := &fixtureProfile{state: json.RawMessage(`{"cookies":[],"origins":[{"origin":"` + origin + `",
+ "localStorage":[{"name":"session","value":"` + marker + `"}],
+ "indexedDB":[{"name":"prefs","version":1,"stores":[{"name":"user","autoIncrement":false,
+ "records":[{"key":"a","value":"persisted-record"}],"indexes":[]}]}]}]}`)}
+	for i := range 4 {
+		profile := primary
+		shot := 0
+		user := int64(1)
+		if i == 2 {
+			user = 2
+			profile = &fixtureProfile{}
+		}
+		b, err := m.NewTab(ctx, user, func(img []byte) { shot = len(img) }, profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		run := func(op Action, val, expect string, ref ...string) {
+			t.Helper()
+			text, e := b.Do(ctx, op, val, strings.Join(ref, ""))
+			if e != nil || !strings.Contains(text, expect) || strings.Contains(text, "private") || strings.Contains(text, "persisted-record") {
+				t.Fatalf("%s expected %q: %v %s", op, expect, e, text)
+			}
+		}
+		if i == 2 {
+			run(ActionOpen, origin+"/check", "anonymous")
+			run(ActionOpen, origin+"/form", "query")
+			run(ActionWait, "loaded", "loaded")
+			for _, ref := range []string{"v3:e4", "v3:e5"} {
+				if _, err := b.Do(ctx, ActionClick, "", ref); err == nil || !strings.Contains(err.Error(), "USER_REQUIRED") {
+					t.Fatal("expected user control", err)
+				}
+			}
+			run(ActionFill, "hello", "v4:e1", "v3:e1")
+			run(ActionSelect, "two", "v5:e1", "v4:e2")
+			run(ActionClick, "", "hello two", "v5:e3")
+			run(ActionPress, "Enter", "searched", "v6:e1")
+			run(ActionBack, "", "anonymous")
+			run(ActionOpen, origin+"/form", "div 立即登录")
+			run(ActionClick, "", "browser headers received", "v9:e6")
+			run(ActionOpen, origin+"/login", "password")
+			shot = 0
+			for _, input := range []Input{
+				{Kind: InputFrame},
+				{Kind: InputDown, X: 50, Y: 25},
+				{Kind: InputUp, X: 50, Y: 25},
+				{Kind: InputText, Text: "test-secret"},
+				{Kind: InputKey, Text: "Enter"},
+				{Kind: InputFinish},
+			} {
+				input.Origin = origin
+				frame, err := b.Control(ctx, input)
+				if err != nil {
+					t.Fatalf("control %s: %v", input.Kind, err)
+				}
+				if input.Kind != InputFinish && (len(frame.Image) == 0 || frame.Origin != input.Origin) {
+					t.Fatal("missing operator frame")
+				}
+			}
+			if shot != 0 || !b.Active() || strings.Contains(string(profile.state), "test-secret") {
+				t.Fatal("manual form leaked")
+			}
+			run(ActionSnapshot, "", "signed-in")
+			run(ActionOpen, origin+"/cors", "sign in")
+			for _, kind := range []InputKind{InputDown, InputUp, InputFrame, InputFinish} {
+				if _, err := b.Control(ctx, Input{Kind: kind, Origin: origin, X: 50, Y: 25}); err != nil {
+					t.Fatal(kind, err)
+				}
+			}
+			for _, marker := range []string{"login-ok", "blocked-read", "blocked-write"} {
+				if !strings.Contains(string(profile.state), marker) {
+					t.Errorf("missing CORS result %s", marker)
+				}
+			}
+			run(ActionOpen, origin+"/challenge", "HTTP_403 Verify")
+			if frame, err := b.Control(ctx, Input{Kind: InputFrame}); err != nil || len(frame.Image) == 0 {
+				t.Fatal("missing HTTP error page", err)
+			}
+			if _, err := b.Control(ctx, Input{Kind: InputFinish}); err != nil || !strings.Contains(string(profile.state), "frame-loaded") {
+				t.Fatal("missing embedded frame", err)
+			}
+			for _, op := range []Action{ActionOpen, ActionSnapshot} {
+				text, err := b.Do(ctx, op, origin+"/denied", "")
+				if err == nil || !strings.Contains(err.Error(), "HTTP_403") || text != "" {
+					t.Fatalf("failed navigation %s: %q %v", op, text, err)
+				}
+			}
+			b.Close()
+			continue
+		}
+		if i == 3 {
+			// A fresh container should restore only this user’s saved profile.
+			run(ActionOpen, origin+"/check", "signed-in")
+			run(ActionOpen, origin+"/logout", "logged out")
+			run(ActionClose, "", "页面已释放")
+			b, err = m.NewTab(ctx, user, nil, profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+			run(ActionOpen, origin+"/check", "anonymous")
+			b.Close()
+			if !strings.Contains(string(primary.state), marker) || !strings.Contains(string(primary.state), "persisted-record") {
+				t.Fatal("localStorage or IndexedDB lost after a cold restart")
+			}
+			continue
+		}
+		url := origin + "/redirect"
+		if i == 1 {
+			url = origin + "/check"
+		}
+		run(ActionOpen, url, "signed-in")
+		if shot == 0 {
+			t.Fatal("missing preview")
+		}
+		run(ActionScroll, "down", "Bottom")
+		run(ActionScroll, "up", "v3:e1")
+		if _, err := b.Do(ctx, ActionFollow, "", "v1:e1"); err == nil {
+			t.Fatal("accepted stale reference")
+		}
+		run(ActionFollow, "", "Page two", "v3:e1")
+		run(ActionOpen, other+"/check", "anonymous")
+		dir := b.page.session.container.(*container).dir
+		if err := b.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("browser directory still present after last tab closed: %v", err)
+		}
+	}
+}
+
+// With only one container, one tab must still be usable while another navigates.
+func TestChromiumSharedTabs(t *testing.T) {
+	if os.Getenv("BROWSER_INTEGRATION") != "1" {
+		t.Skip("run make browser-test")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	defer cancel()
+	loading, unblock := make(chan struct{}), make(chan struct{})
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			close(loading)
+			select {
+			case <-unblock:
+				io.WriteString(w, "slow page")
+			case <-r.Context().Done():
+			}
+			return
+		}
+		fixtureSite(t, w, r)
+	}))
+	defer site.Close()
+	m, err := NewManager(ctx, "tabs-"+sessionID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	profile := &fixtureProfile{}
+	a, err := m.NewTab(ctx, 1, nil, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := m.NewTab(ctx, 1, nil, &fixtureProfile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if _, err := b.Do(ctx, ActionSnapshot, "", ""); err == nil || !strings.Contains(err.Error(), "NO_PAGE") {
+		t.Fatalf("expected an existing blank Chromium page before navigation, got %v", err)
+	}
+	if _, err := a.Do(ctx, ActionOpen, site.URL+"/redirect", ""); err != nil {
+		t.Fatal(err)
+	}
+	slow := make(chan error, 1)
+	go func() {
+		_, err := a.Do(ctx, ActionOpen, site.URL+"/slow", "")
+		slow <- err
+	}()
+	select {
+	case <-loading:
+	case err := <-slow:
+		t.Fatal("unexpected slow navigation result", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	fast, stop := context.WithTimeout(ctx, 5*time.Second)
+	text, err := b.Do(fast, ActionOpen, site.URL+"/check", "")
+	stop()
+	close(unblock)
+	if err != nil || !strings.Contains(text, "signed-in") {
+		t.Fatal("second tab blocked or missing login", err, text)
+	}
+	if err := <-slow; err != nil {
+		t.Fatal(err)
+	}
+	if text, err := a.Do(ctx, ActionSnapshot, "", ""); err != nil || !strings.Contains(text, "slow page") {
+		t.Fatal("first tab navigated away", err, text)
+	}
+	a.Close()
+	if text, err := b.Do(ctx, ActionFollow, "", "v1:e1"); err != nil || !strings.Contains(text, "Page two") {
+		t.Fatal("lost second tab's refs", err, text)
+	}
+	if _, err := b.Do(ctx, ActionOpen, site.URL+"/logout", ""); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(profile.state), "private") {
+		t.Fatal("logout not written to shared profile")
+	}
+}

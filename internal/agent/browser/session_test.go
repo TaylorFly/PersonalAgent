@@ -1,0 +1,238 @@
+package browser
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// 分别统计关闭页面和销毁容器，验证一个标签页退出不会中断其他标签页。
+type trackingInstance struct {
+	fakeInstance
+	drops, removals atomic.Int32
+	rejectDrop      bool
+}
+
+func (f *trackingInstance) call(ctx context.Context, cmd command) (response, error) {
+	if cmd.Op == opDropPage {
+		f.drops.Add(1)
+		if f.rejectDrop {
+			return response{Error: "DROP_FAILED"}, nil
+		}
+	}
+	return f.fakeInstance.call(ctx, cmd)
+}
+
+func (f *trackingInstance) remove() error {
+	f.removals.Add(1)
+	return f.fakeInstance.remove()
+}
+
+// openTestTab 打开一个模拟页面，测试结束时自动回收。
+func openTestTab(t *testing.T, m *Manager, parent context.Context) *Tab {
+	t.Helper()
+	tab, err := m.NewTab(parent, 1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tab.Close() })
+	if _, err := tab.Do(parent, ActionOpen, "https://docs.example", ""); err != nil {
+		t.Fatal(err)
+	}
+	return tab
+}
+
+func TestNewTabStartsSessionBeforeFirstFrame(t *testing.T) {
+	m := testManager(t)
+	ctx := t.Context()
+	profile := &fixtureProfile{}
+	starts := 0
+	m.newInstance = func() instance {
+		return &fakeInstance{started: func(context.Context) error {
+			starts++
+			if profile.loads != 1 {
+				t.Errorf("expected profile before container startup, loads=%d", profile.loads)
+			}
+			return nil
+		}}
+	}
+	sidebar, err := m.NewTab(ctx, 1, nil, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sidebar.Close()
+	if !sidebar.Active() || len(m.sessionsByUser) != 1 || profile.loads != 1 || starts != 1 {
+		t.Fatal("NewTab returned before the session was ready")
+	}
+
+	if _, err := sidebar.Control(ctx, Input{Kind: InputFrame}); err != nil {
+		t.Fatal(err)
+	}
+	agent := openTestTab(t, m, ctx)
+	if starts != 1 || profile.loads != 1 || profile.saves != 1 {
+		t.Fatalf("starts=%d loads=%d saves=%d", starts, profile.loads, profile.saves)
+	}
+	if sidebar.page.session != agent.page.session || sidebar.page.id == agent.page.id {
+		t.Fatal("sidebar and agent should have distinct pages in one session")
+	}
+}
+
+func TestConcurrentTabsReleaseFailedSession(t *testing.T) {
+	m := newManager()
+	f := &trackingInstance{}
+	m.newInstance = func() instance { return f }
+	var starts atomic.Int32
+	f.started = func(ctx context.Context) error {
+		starts.Add(1)
+		// 等两个标签页都拿到引用后再模拟失败，避免测成两次独立启动。
+		for {
+			m.mu.Lock()
+			refs := m.sessionsByUser[1].refs
+			m.mu.Unlock()
+			if refs == 2 {
+				return errors.New("startup failed")
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if _, err := m.NewTab(ctx, 1, nil, nil); err == nil {
+				t.Error("expected startup failure")
+			}
+		})
+	}
+	wg.Wait()
+	if ctx.Err() != nil || starts.Load() != 1 || f.removals.Load() != 1 || len(m.sessionsByUser) != 0 {
+		t.Fatalf("starts=%d removals=%d sessions=%d ctx=%v", starts.Load(), f.removals.Load(), len(m.sessionsByUser), ctx.Err())
+	}
+	m.Close()
+}
+
+func TestClosePageKeepsSiblingAndAllowsReopen(t *testing.T) {
+	m := testManager(t)
+	f := &trackingInstance{}
+	m.newInstance = func() instance { return f }
+	ctx := t.Context()
+	a, b := openTestTab(t, m, ctx), openTestTab(t, m, ctx)
+	oldID := a.page.id
+	if _, err := a.Do(ctx, ActionClose, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if a.Active() || !b.Active() || f.drops.Load() != 1 || f.removals.Load() != 0 {
+		t.Fatal("closing a page must drop only that page")
+	}
+	a = openTestTab(t, m, ctx)
+	if a.page.id == oldID || a.page.session != b.page.session {
+		t.Fatal("expected a new page in the same user session")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if f.drops.Load() != 3 || f.removals.Load() != 1 {
+		t.Fatal("only the last tab should close the user session")
+	}
+}
+
+func TestDropFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		instance *trackingInstance
+	}{
+		{"communication", &trackingInstance{fakeInstance: fakeInstance{failOp: opDropPage}}},
+		{"rejected", &trackingInstance{rejectDrop: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testManager(t)
+			m.newInstance = func() instance { return tc.instance }
+			ctx := t.Context()
+			a, b := openTestTab(t, m, ctx), openTestTab(t, m, ctx)
+			if text, err := a.Do(ctx, ActionClose, "", ""); err == nil || text != "" {
+				t.Fatalf("false success on drop failure: %q, %v", text, err)
+			}
+			if a.Active() || !b.Active() {
+				t.Fatal("failed drop must detach only its own tab")
+			}
+			if err := b.Close(); err == nil {
+				t.Fatal("Close ignored drop failure")
+			}
+			if tc.instance.drops.Load() != 2 || tc.instance.removals.Load() != 1 {
+				t.Fatal("failed drops must still release the container exactly once")
+			}
+		})
+	}
+}
+
+func TestConcurrentTabClose(t *testing.T) {
+	m := testManager(t)
+	f := &trackingInstance{}
+	m.newInstance = func() instance { return f }
+	ctx := t.Context()
+	tab := openTestTab(t, m, ctx)
+	sibling := openTestTab(t, m, t.Context())
+	var wg sync.WaitGroup
+	wg.Go(func() { tab.Close() })
+	wg.Go(func() { tab.Close() })
+	wg.Go(func() { tab.Do(ctx, ActionClose, "", "") })
+	wg.Wait()
+	if f.drops.Load() != 1 || f.removals.Load() != 0 {
+		t.Fatal("concurrent shutdown should drop exactly one page")
+	}
+	if _, err := sibling.Do(t.Context(), ActionSnapshot, "", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNewTabFailureKeepsSibling(t *testing.T) {
+	m := testManager(t)
+	f := &trackingInstance{}
+	m.newInstance = func() instance { return f }
+	ctx := t.Context()
+	sibling := openTestTab(t, m, ctx)
+	f.failOp = opNewPage
+	if tab, err := m.NewTab(ctx, 1, nil, nil); err == nil || tab != nil {
+		t.Fatal("NewTab did not report a page creation failure")
+	}
+	if f.drops.Load() != 1 || f.removals.Load() != 0 || sibling.page.session.refs != 1 {
+		t.Fatal("failure must release only the failed page")
+	}
+	if _, err := sibling.Do(ctx, ActionSnapshot, "", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTabSurvivesCreatingJob(t *testing.T) {
+	m := testManager(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	tab := openTestTab(t, m, ctx)
+	cancel()
+	if _, err := tab.Control(t.Context(), Input{Kind: InputFrame}); err != nil {
+		t.Fatal("sidebar lost the page after job cancellation", err)
+	}
+	m.Close()
+	if tab.Active() {
+		t.Fatal("shutdown left a tab active")
+	}
+}
+
+func TestPageCommandRejectsManagementOps(t *testing.T) {
+	for _, op := range []commandOp{opStartSession, opRenewSession, opNewPage, opDropPage, opCheckpoint, opManual, opComplete, opRead} {
+		if _, err := Action(op).pageCommand("", ""); err == nil {
+			t.Fatalf("management command %q forwarded as a page action", op)
+		}
+	}
+}

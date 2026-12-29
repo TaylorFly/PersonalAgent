@@ -1,0 +1,5 @@
+internal/agent/browser/seccomp.json is adapted from Microsoft Playwright v1.66.1
+https://github.com/microsoft/playwright/blob/v1.66.1/utils/docker/seccomp_profile.json
+Apache License 2.0 (see LICENSE.playwright).
+Local change: allow chroot for the Chromium sandbox in a user namespace
+while dropping all container capabilities.
