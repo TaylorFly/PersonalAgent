@@ -1,283 +1,218 @@
-// 会话 = 后端的一条 bot，消息全部来自后端：
-//   1) 打开会话时 GET /bot/history
-//   2) 一条常驻的 SSE（/bot/stream），用户消息、定时任务的结果都从这里推过来
-// 本地不缓存任何东西（只有登录 token 在 localStorage），方便调试后端。
-// 发消息只是 POST /bot/send 入队，agent 在服务端队列里跑。
-import { computed, ref } from 'vue'
-import { api } from '../api'
-import router from '../router'
+import { useEffect, useRef, useState } from 'react'
+import { api } from '../api.js'
 
-export const sessions = ref([])
-export const activeId = ref('')
-export const notice = ref('')
-
-export const active = computed(
-  () => sessions.value.find((s) => s.id === activeId.value) || null,
-)
-
-export const pending = computed(() => !!active.value?.pending)
-
-// 浏览器的调用和常规结果不进入消息区。保留工具报错和最终答复。
-function hiddenBrowserStep({ type, browser, payload = '' }) {
-  if (!browser) return false
-  if (type === 'tool_call') return true
-  return type === 'tool_result' && (!payload.startsWith('ERROR:') || payload.startsWith('ERROR: USER_REQUIRED'))
+function session(id, title) {
+  return { id: String(id), title: title || '新对话', messages: [], lastEventId: 0 }
 }
 
-const newId = () => crypto.randomUUID()
-
-const streams = new Map() // sessionId -> AbortController
-
-function fail(err, prefix) {
-  if (err.status === 401) {
-    router.replace('/login')
-    return
-  }
-  notice.value = `${prefix}：${err.message}`
-}
-
-// 登录后拉一次 bot 列表；一条 bot 就是一个会话
-export async function loadSessions() {
-  let bots
-  try {
-    bots = await api.bots.list()
-  } catch (err) {
-    fail(err, '加载列表失败')
-    return
-  }
-  sessions.value = (bots || []).map((b) => ({
-    id: String(b.id),
-    title: b.name || '新对话',
-    messages: [],
-    lastEventId: 0,
-  }))
-  if (!sessions.value.some((s) => s.id === activeId.value)) {
-    activeId.value = sessions.value[0]?.id || ''
-  }
-  await loadHistory(activeId.value)
-  openStream(active.value)
-}
-
-export async function createSession(title = '新对话') {
-  let res
-  try {
-    res = await api.bots.create(title)
-  } catch (err) {
-    if (err.status === 401) {
-      router.replace('/login')
-      return null
-    }
-    throw err // 调用方展示错误：弹窗里看不到聊天区的 notice
-  }
-  sessions.value.unshift({
-    id: String(res.id),
-    title,
-    messages: [],
-    lastEventId: 0,
-  })
-  activeId.value = sessions.value[0].id
-  openStream(active.value)
-  return res.id
-}
-
-export async function selectSession(id) {
-  activeId.value = id
-  await loadHistory(id)
-  openStream(active.value)
-}
-
-// 还原聊天记录，隐藏的工具事件也要计入 SSE 重连游标。
-export async function loadHistory(id) {
-  const session = sessions.value.find((s) => String(s.id) === String(id))
-  if (!session) return
-
-  let vos
-  try {
-    vos = await api.bots.history(id)
-  } catch (err) {
-    return fail(err, '加载历史失败')
-  }
-  const mark = { tool_call: '→ ', tool_result: '← ' }
-  const history = vos || []
-  session.lastEventId = history.reduce((max, vo) => Math.max(max, Number(vo.id) || 0), 0)
-  session.messages = history.filter((vo) => !hiddenBrowserStep(vo)).map((vo) => ({
-    id: newId(),
-    eventId: Number(vo.id) || 0,
-    role: vo.type === 'user' ? 'user' : vo.type in mark ? 'tool' : 'assistant',
-    content: (mark[vo.type] || '') + (vo.payload || '（空）'),
-    source: vo.source,
-    at: Date.parse(vo.at) || Date.now(),
-  }))
-}
-
-export async function removeSession(id) {
-  closeStream(id)
-  try {
-    await api.bots.remove(id)
-  } catch (err) {
-    if (err.status !== 404) return fail(err, '删除失败')
-    notice.value = '这条 Bot 已经不在了，已从列表移除'
-  }
-  sessions.value = sessions.value.filter((s) => s.id !== id)
-  if (activeId.value === id) activeId.value = sessions.value[0]?.id || ''
-}
-
-export function reset() {
-  for (const id of [...streams.keys()]) closeStream(id)
-  sessions.value = []
-  activeId.value = ''
-}
-
-function addMessage(session, role, content, at = Date.now(), source, eventId = 0, optimistic = false) {
-  session.messages.push({ id: newId(), eventId, optimistic, role, content, at, source })
-  // 返回数组里的元素（响应式代理），直接改原始对象不会触发重新渲染
-  return session.messages[session.messages.length - 1]
-}
-
-// 一条常驻的事件流。切会话、登出才断；断了重连时带上 after_id，由服务端补齐缺口并去重。
-async function openStream(session) {
-  if (!session || streams.has(session.id)) return
-
-  const ctrl = new AbortController()
-  streams.set(session.id, ctrl)
-
-  try {
-    while (!ctrl.signal.aborted) {
-      try {
-        await api.stream(session.id, (ev) => applyEvent(session, ev), ctrl.signal, {
-          afterId: session.lastEventId || 0,
-        })
-      } catch (err) {
-        if (err.name === 'AbortError' || ctrl.signal.aborted) return
-        if (err.status === 401) {
-          router.replace('/login')
-          return
-        }
-        notice.value = '连接断开，正在重连…'
-      }
-      session.frame = null
-      if (ctrl.signal.aborted) return
-
-      // 后端重启、网关超时都会让流结束，等一会儿再带 lastEventId 重连，服务端自动补齐缺口
-      await new Promise((r) => setTimeout(r, 2000))
-    }
-  } finally {
-    streams.delete(session.id)
-  }
-}
-
-function closeStream(id) {
-  const ctrl = streams.get(id)
-  if (!ctrl) return
-  ctrl.abort()
-  streams.delete(id)
-}
-
-// 服务端推来的一条事件 -> 界面上的一个气泡。
-// 带单调递增 id：客户端也做一次兜底去重，并对本地乐观插入的 user 消息做 id 绑定避免重复渲染。
-function applyEvent(session, ev) {
-  notice.value = '' // 有事件说明连接是通的，清掉"正在重连"
-  const evId = Number(ev.id) || 0
-  if (evId > 0) {
-    if (evId <= (session.lastEventId || 0)) return
-    session.lastEventId = evId
-    if (session.messages.some((m) => m.eventId === evId)) return
-  }
-
+// 历史和 SSE 共用游标。浏览器内部步骤也占用 ID，但只展示需要用户处理的错误。
+export function applyEvent(chat, ev, live = true) {
+  const id = Number(ev.id) || 0
+  if (id && id <= chat.lastEventId) return
+  if (id) chat.lastEventId = id
+  const content = ev.payload || ''
   const at = Date.parse(ev.at) || Date.now()
-  const p = ev.payload || ''
-
+  const message = { id, type: ev.type, source: ev.source, at, content }
+  const last = chat.messages.at(-1)
   switch (ev.type) {
     case 'browser_preview': {
-      if (!/^\d+\/\d+\/\d+$/.test(p)) return
-      const [job, epoch, seq] = p.split('/')
-      const previous = session.frame
-      if (previous && (BigInt(job) < BigInt(previous.job) ||
-        (job === previous.job && (+epoch < +previous.epoch ||
-          (epoch === previous.epoch && +seq <= +previous.seq))))) return
-      session.pending = true
-      session.frame = { job, epoch, seq }
-      break
+      if (!/^\d+\/\d+\/\d+$/.test(content)) return
+      const [job, epoch, seq] = content.split('/')
+      const prev = chat.frame
+      if (prev && (BigInt(job) < BigInt(prev.job) ||
+        (job === prev.job && (+epoch < +prev.epoch ||
+        (epoch === prev.epoch && +seq <= +prev.seq))))) return
+      chat.frame = { job, epoch, seq }
+      chat.pending = true
+      return
     }
-    case 'answer':
-      session.frame = null
-      addMessage(session, 'assistant', p || '（空回复）', at, ev.source, evId)
-      session.pending = false
-      break
-    case 'error':
-      session.frame = null
-      addMessage(session, 'assistant', `出错了：${p}`, at, ev.source, evId)
-      session.pending = false
-      break
-    case 'tool_call':
-      session.pending = true
-      if (p === 'browser_close: {}') session.frame = null
-      if (hiddenBrowserStep(ev)) break
-      addMessage(session, 'tool', `→ ${p}`, at, ev.source, evId)
-      break
-    case 'tool_result':
-      if (hiddenBrowserStep(ev)) break
-      addMessage(session, 'tool', `← ${p}`, at, ev.source, evId)
-      break
     case 'user': {
-      if (ev.source !== 'cron') {
-        const pendingUser = session.messages.find(
-          (m) => m.role === 'user' && m.optimistic && !m.eventId,
-        )
-        if (pendingUser) {
-          pendingUser.eventId = evId
-          pendingUser.optimistic = false
-          pendingUser.at = at
-          break
-        }
+      // 入队响应和同一条 SSE 可能以任意顺序到达。
+      const local = chat.messages.find(m => m.type === 'user' &&
+        ((id && m.id === id) || (m.optimistic && ev.source !== 'cron')))
+      if (local) {
+        Object.assign(local, { id, at, optimistic: false })
+        return
       }
-      session.pending = true
-      addMessage(session, 'user', p, at, ev.source, evId)
+      chat.pending = live
       break
     }
+    case 'tool_call': {
+      chat.pending = live
+      if (content === 'browser_close: {}') chat.frame = null
+      if (ev.browser) return
+      const split = content.indexOf(': ')
+      message.name = split < 0 ? content : content.slice(0, split)
+      if (split >= 0) message.args = content.slice(split + 2)
+      break
+    }
+    case 'tool_result':
+      if (ev.browser && (!content.startsWith('ERROR:') || content.startsWith('ERROR: USER_REQUIRED'))) return
+      if (!ev.browser && last?.type === 'tool_call' && last.result === undefined) {
+        last.result = content
+        last.duration = Math.max(0, at - last.at)
+        return
+      }
+      message.name = ev.browser ? '浏览器' : '工具结果'
+      message.result = content
+      break
+    case 'answer':
+    case 'error':
+      chat.frame = null
+      chat.pending = false
+      break
+    default:
+      return
   }
+  chat.messages.push(message)
 }
 
-export async function send(text) {
-  const content = text.trim()
-  if (!content || pending.value) return
+export function useChat() {
+  const [sessions, setSessions] = useState([])
+  const [activeId, setActiveId] = useState('')
+  const active = sessions.find(chat => chat.id === activeId) || sessions[0]
+  const [notice, setNotice] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [creating, setCreating] = useState(false)
+  const streams = useRef(new Map())
+  useEffect(() => () => {
+    for (const ctrl of streams.current.values()) ctrl.abort()
+    streams.current.clear()
+  }, [])
 
-  if (!active.value) {
+  function fail(error, prefix) {
+    if (error.status === 401) location.replace('/login')
+    else setNotice(prefix + '：' + error.message)
+  }
+
+  useEffect(() => {
+    let ignore = false
+    api.bots.list().then(bots => {
+      if (ignore) return
+      const list = (bots || []).map(b => session(b.id, b.name))
+      setSessions(list)
+    }).catch(e => fail(e, '加载列表失败')).finally(() => setLoading(false))
+    return () => { ignore = true }
+  }, [])
+
+  // 停止事件不会写进历史。后台任务结束后再断流，避免闲置会话耗尽浏览器连接。
+  useEffect(() => {
+    for (const [chat, controller] of streams.current) {
+      if (chat !== active && !chat.pending) {
+        controller.abort()
+        streams.current.delete(chat)
+      }
+    }
+    if (!active || streams.current.has(active)) return
+    const { id } = active
+    const ctrl = new AbortController()
+    streams.current.set(active, ctrl)
+    async function listen() {
+      if (!active.ready) {
+        try {
+          const history = await api.bots.history(id)
+          if (ctrl.signal.aborted) return
+          for (const event of history || []) applyEvent(active, event, false)
+        } catch (e) {
+          if (ctrl.signal.aborted) return
+          fail(e, '加载历史失败')
+          if (e.status === 401) return
+        }
+        active.ready = true
+        setSessions(list => [...list])
+      }
+      while (!ctrl.signal.aborted) {
+        try {
+          await api.stream(id, event => {
+            if (ctrl.signal.aborted) return
+            applyEvent(active, event)
+            setSessions(list => [...list])
+          }, ctrl.signal, {
+            afterId: active.lastEventId,
+            onOpen() {
+              if (active.disconnected) {
+                active.disconnected = false
+                setSessions(list => [...list])
+              }
+            },
+          })
+        } catch (e) {
+          if (e.status === 401) return fail(e)
+        }
+        if (ctrl.signal.aborted) return
+        active.frame = null
+        active.disconnected = true
+        setSessions(list => [...list])
+        await new Promise(resolve => setTimeout(resolve, 2000))
+      }
+    }
+    listen()
+  }, [active, sessions])
+
+  async function create(title) {
+    setCreating(true)
     try {
-      await createSession()
-    } catch (err) {
-      return fail(err, '新建失败')
+      const { id } = await api.bots.create(title)
+      const next = session(id, title)
+      next.ready = true
+      setSessions(list => [next, ...list])
+      setActiveId(next.id)
+      setNotice('')
+      return next
+    } catch (e) {
+      if (e.status === 401) fail(e)
+      throw e
+    } finally {
+      setCreating(false)
     }
   }
-  const session = active.value // 一定要从数组里取，直接 push 到新对象不会触发响应式
-  if (!session) return
 
-  const optimisticMsg = addMessage(session, 'user', content, Date.now(), 'user', 0, true)
-  if (session.messages.length === 1) session.title = content.slice(0, 20)
-  session.pending = true
-  openStream(session) // 第一次发言时保证流是连着的
-
-  try {
-    const res = await api.sendMessage(session.id, content)
-    if (res?.id && !optimisticMsg.eventId) {
-      optimisticMsg.eventId = Number(res.id) || 0
+  async function remove(chat) {
+    try {
+      await api.bots.remove(chat.id)
+    } catch (e) {
+      if (e.status !== 404) return fail(e, '删除失败')
     }
-    optimisticMsg.optimistic = false
-    notice.value = ''
-  } catch (err) {
-    optimisticMsg.optimistic = false
-    session.pending = false
-    if (err.status === 401) router.replace('/login')
-    else fail(err, '发送失败')
+    streams.current.get(chat)?.abort()
+    streams.current.delete(chat)
+    setSessions(list => list.filter(s => s !== chat))
   }
-}
 
-// 停下正在跑的那条（排队中的不动）
-export async function stop() {
-  if (!active.value) return
-  try {
-    await api.bots.stop(active.value.id)
-  } catch (err) {
-    fail(err, '停止失败')
+  async function send(text) {
+    let chat = active
+    if (!chat) {
+      try {
+        chat = await create(text.slice(0, 20))
+      } catch (e) {
+        return fail(e, '新建失败')
+      }
+    }
+    const message = { type: 'user', content: text, at: Date.now(), optimistic: true }
+    chat.messages.push(message)
+    chat.pending = true
+    setNotice('')
+    setSessions(list => [...list])
+    try {
+      const res = await api.sendMessage(chat.id, text)
+      if (res?.id) {
+        message.id = Number(res.id)
+        message.optimistic = false
+      }
+    } catch (e) {
+      if (message.optimistic) {
+        message.optimistic = false
+        message.failed = true
+        chat.pending = false
+        setSessions(list => [...list])
+      }
+      fail(e, '发送失败')
+    }
+  }
+
+  return {
+    sessions, active, notice, creating, loading: loading || !!(active && !active.ready),
+    create, remove, send,
+    select(chat) { setActiveId(chat.id); setNotice('') },
+    stop() { api.bots.stop(active.id).catch(e => fail(e, '停止失败')) },
   }
 }

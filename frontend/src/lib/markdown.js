@@ -1,4 +1,4 @@
-// Markdown 渲染：模型输出是不可信内容，parse 完必须过一遍 DOMPurify 再上 v-html。
+// Markdown 渲染：模型输出是不可信内容，parse 完必须过一遍 DOMPurify 再渲染。
 // gfm 打开表格/删除线/任务列表；breaks 让单个换行也生效（聊天场景更符合直觉）。
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'

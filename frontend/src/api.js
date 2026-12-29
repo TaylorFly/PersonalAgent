@@ -76,7 +76,7 @@ async function sendMessage(botId, prompt) {
 // 定时任务、别的标签页发的消息，都会从这里推过来。
 // 传入 afterId 时，服务端先订阅再查库补齐并按 ID 去重，
 // 保证先 Send 再 Stream 或断线重连都不会丢消息。
-async function stream(botId, onEvent, signal, { afterId } = {}) {
+async function stream(botId, onEvent, signal, { afterId, onOpen } = {}) {
   const params = new URLSearchParams()
   if (afterId !== undefined && afterId !== null) {
     params.set('after_id', String(afterId))
@@ -97,6 +97,7 @@ async function stream(botId, onEvent, signal, { afterId } = {}) {
   }
   if (!res.ok) throw await toApiError(res)
 
+  onOpen?.()
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buf = ''
