@@ -142,9 +142,10 @@ func (p *page) drop() error {
 
 // Tab 在整个生命周期内只操作一个页面。关闭后需要通过 NewTab 创建新标签页。
 type Tab struct {
-	manager *Manager
-	page    *page
-	preview func([]byte)
+	manager     *Manager
+	page        *page
+	preview     func([]byte)
+	saveOnClose bool // 侧栏可能在用户点击“完成并交还”之前断开
 
 	mu     sync.Mutex // 避免页面操作和关闭同时进行
 	owner  context.Context
@@ -226,6 +227,15 @@ func (b *Tab) closeLocked() error {
 		return nil
 	}
 	b.cancel()
+	if b.saveOnClose {
+		// 断线时请求上下文可能已取消。保存失败也必须继续释放页面和会话。
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		warning, err := b.page.session.checkpoint(ctx)
+		cancel()
+		if err != nil || warning != "" {
+			slog.Warn("关闭侧栏时未能保存网站状态", "err", err, "warning", warning)
+		}
+	}
 	err := b.page.drop()
 	b.manager.release(b.page.session)
 	b.page = nil

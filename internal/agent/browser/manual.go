@@ -57,6 +57,7 @@ func (b *Tab) Control(ctx context.Context, input Input) (Frame, error) {
 	if b.owner.Err() != nil {
 		return Frame{}, errors.New("浏览会话已结束")
 	}
+	b.saveOnClose = true
 	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 	msg := command{Op: opManual, Input: &input}

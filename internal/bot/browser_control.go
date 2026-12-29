@@ -13,13 +13,9 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Keep the JWT out of the WebSocket URL and access logs.
-/**
- * 先建立ws连接，连接成功之后：
- * 先判断是否有活跃的tab，如果有则直接复用，否则
- * 根据是否能查找到最后一个url选择在浏览器中先返回历史的url还是开一个空的tab
- * 将frame返回给user，然后ws监听用户的input
- */
+const browserIdleTimeout = 5 * time.Minute
+
+// BrowserControl 从首条 WebSocket 消息读取 JWT，避免凭证出现在 URL 和访问日志中。
 func (h *BotHandler) BrowserControl(auth *util.Manager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		conn, err := websocket.Accept(c.Writer, c.Request, nil)
@@ -83,11 +79,16 @@ func (b *Browsing) control(ctx context.Context, conn *websocket.Conn, user, botI
 		}
 		page.tab = tab
 	}
+	// 只取消 WebSocket 读写，避免空闲到期打断正在取帧的浏览器请求。
+	wsCtx, cancel := context.WithCancel(ctx)
+	page.idle = time.AfterFunc(browserIdleTimeout, cancel)
 	page.mode = manualPage
 	page.Unlock()
 	defer func() {
 		page.Lock()
 		defer page.Unlock()
+		page.idle.Stop()
+		cancel()
 		b.retirePage(owner, page)
 	}()
 
@@ -96,14 +97,11 @@ func (b *Browsing) control(ctx context.Context, conn *websocket.Conn, user, botI
 		if err != nil {
 			return err
 		}
-		if err = wsjson.Write(ctx, conn, reply); err != nil {
+		if err = wsjson.Write(wsCtx, conn, reply); err != nil {
 			return err
 		}
 		input = browser.Input{}
-		read, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		err = wsjson.Read(read, conn, &input)
-		cancel()
-		if err != nil {
+		if err := wsjson.Read(wsCtx, conn, &input); err != nil {
 			return err
 		}
 	}
@@ -112,6 +110,10 @@ func (b *Browsing) control(ctx context.Context, conn *websocket.Conn, user, botI
 func (p *livePage) control(ctx context.Context, input browser.Input) (any, error) {
 	p.Lock()
 	defer p.Unlock()
+	// 前端会自动取帧，即使用户和 Agent 都没有操作。
+	if input.Kind != browser.InputFrame {
+		p.idle.Reset(browserIdleTimeout)
+	}
 	if input.Kind == browser.InputTakeover {
 		p.mode = manualPage
 		input = browser.Input{Kind: browser.InputFrame}

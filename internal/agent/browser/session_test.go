@@ -80,6 +80,39 @@ func TestNewTabStartsSessionBeforeFirstFrame(t *testing.T) {
 	}
 }
 
+func TestSidebarCloseSavesOnceAndAlwaysReleases(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fail  commandOp
+		saves int
+	}{
+		{"disconnect", "", 1},
+		{"checkpoint failed", opCheckpoint, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testManager(t)
+			f := &trackingInstance{fakeInstance: fakeInstance{failOp: tc.fail}}
+			m.newInstance = func() instance { return f }
+			profile := &fixtureProfile{}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tab, err := m.NewTab(ctx, 1, nil, profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = tab.Control(ctx, Input{Kind: InputFrame}); err != nil {
+				t.Fatal(err)
+			}
+			cancel()
+			tab.Close()
+			tab.Close()
+			if profile.saves != tc.saves || f.drops.Load() != 1 || f.removals.Load() != 1 {
+				t.Fatalf("saves=%d drops=%d removals=%d", profile.saves, f.drops.Load(), f.removals.Load())
+			}
+		})
+	}
+}
+
 func TestConcurrentTabsReleaseFailedSession(t *testing.T) {
 	m := newManager()
 	f := &trackingInstance{}

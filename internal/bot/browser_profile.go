@@ -21,7 +21,7 @@ type browserProfile struct {
 }
 
 func (p *browserProfile) aad() []byte {
-	return []byte(fmt.Sprintf("browser-profile/v1/%d", p.user))
+	return fmt.Appendf(nil, "browser-profile/v1/%d", p.user)
 }
 
 func (p *browserProfile) Load(ctx context.Context) (json.RawMessage, error) {

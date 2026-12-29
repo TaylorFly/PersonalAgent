@@ -124,6 +124,7 @@ type livePage struct {
 	sync.Mutex
 	tab  *browser.Tab
 	mode pageMode
+	idle *time.Timer // 仅在侧栏连接期间计时，Agent 和用户共用
 }
 
 // lockPage 返回已加锁的页面，调用方负责解锁。主要是考虑到Agent正在操作的时候用户接管，需要先等Agent完成之后
@@ -185,8 +186,10 @@ func (w *Worker) registerBrowser(ctx context.Context, job *BotJob, reg *tools.Re
 			if op != browser.ActionSnapshot {
 				return "", errors.New("用户正在接管，只能用 browser_snapshot 查看页面。操作前请用户点击“完成并交还”")
 			}
+			page.idle.Reset(browserIdleTimeout)
 			return page.tab.ReadPage(call)
 		case page.mode == sharedPage:
+			page.idle.Reset(browserIdleTimeout)
 			if op == browser.ActionClose {
 				if err := page.tab.Close(); err != nil {
 					return "", err
