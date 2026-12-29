@@ -3,8 +3,6 @@ package tools
 import (
 	"context"
 	"time"
-
-	"gin-learn/internal/agent/sandbox"
 )
 
 type BashArgs struct {
@@ -12,7 +10,7 @@ type BashArgs struct {
 	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema_description:"超时秒数，默认 60"`
 }
 
-func newBashTool(box *sandbox.Docker) func(context.Context, BashArgs) (string, error) {
+func newBashTool(box commandRunner) func(context.Context, BashArgs) (string, error) {
 	return func(ctx context.Context, in BashArgs) (string, error) {
 		res, err := box.Exec(ctx, in.Command, time.Duration(in.TimeoutSec)*time.Second)
 		if err != nil {

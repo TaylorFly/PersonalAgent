@@ -113,16 +113,12 @@ func (o Options) pidsLimit() int {
 }
 
 // Start 起一个新容器。sessionID 决定容器名和宿主机 workspace 目录。
-// seed 是首次创建时写进 workspace 的文件（key 为相对路径，已存在的跳过、永不覆盖）。
-func Start(ctx context.Context, sessionID string, seed map[string]string, opts Options) (*Docker, error) {
+func Start(ctx context.Context, sessionID string, opts Options) (*Docker, error) {
 	hostWS, err := workspacePath(opts.baseDir(), sessionID) // 宿主机侧的工作区目录
 	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(hostWS, 0o777); err != nil {
-		return nil, err
-	}
-	if err := seedDir(hostWS, seed); err != nil {
 		return nil, err
 	}
 
@@ -268,23 +264,6 @@ func safeName(s string) string {
 		return "default"
 	}
 	return cleaned
-}
-
-// seedDir 写入初始记忆文件；已存在的文件跳过，避免覆盖会话恢复后的内容。
-func seedDir(hostWS string, files map[string]string) error {
-	for rel, content := range files {
-		p := filepath.Join(hostWS, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o777); err != nil {
-			return err
-		}
-		if _, err := os.Stat(p); err == nil {
-			continue
-		}
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // limitWriter 只保留前 max 字节（超出丢弃并在末尾提示）。

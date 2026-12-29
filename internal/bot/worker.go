@@ -342,14 +342,6 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 		}
 	}
 
-	// 获取或冷启动恢复容器；对话结束后不销毁容器，留给高频多轮对话直接复用
-	box, err := w.sandboxes.Acquire(ctx, strconv.FormatInt(job.BotID, 10))
-	if err != nil {
-		logger.Error("启动沙箱失败", "err", err)
-		w.publish(ctx, job, core.NewError(errors.New("启动沙箱失败"), job.BotID), leaseLost, onLeaseLost)
-		return err
-	}
-
 	userID := job.UserID
 	if userID <= 0 {
 		if b, err := w.repo.GetBot(ctx, job.BotID); err == nil && b != nil {
@@ -357,7 +349,15 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 		}
 	}
 
-	reg := tools.NewSandboxRegistry(box)
+	// 懒加载沙箱工具
+	reg := tools.NewLazySandboxRegistry(func(ctx context.Context) (*sandbox.Docker, error) {
+		box, err := w.sandboxes.Acquire(ctx, strconv.FormatInt(job.BotID, 10))
+		if err != nil {
+			logger.Error("启动沙箱失败", "err", err)
+			return nil, errors.New("启动沙箱失败")
+		}
+		return box, nil
+	})
 	registerRemind(w.repo, job.BotID, reg)
 	tools.RegisterTavily(reg, w.tavilyKey)
 

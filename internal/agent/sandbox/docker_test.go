@@ -75,7 +75,7 @@ func TestDockerStop(t *testing.T) {
 	if image == "" {
 		t.Skip("设置 SANDBOX_TEST_IMAGE 以运行 Docker 集成测试")
 	}
-	box, err := Start(t.Context(), fmt.Sprintf("test-stop-%d", time.Now().UnixNano()), nil,
+	box, err := Start(t.Context(), fmt.Sprintf("test-stop-%d", time.Now().UnixNano()),
 		Options{Image: image, BaseDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)

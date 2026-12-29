@@ -1,9 +1,7 @@
 package tools
 
-import "gin-learn/internal/agent/sandbox"
-
 // NewSandboxRegistry 组装整套工具：6 个文件工具 + bash，全部在容器里执行。
-func NewSandboxRegistry(box *sandbox.Docker) *Registry {
+func NewSandboxRegistry(box commandRunner) *Registry {
 	ft := newFileTools(box)
 
 	return NewRegistry().
