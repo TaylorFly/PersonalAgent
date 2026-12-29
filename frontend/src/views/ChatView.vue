@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import BrandMark from '../components/BrandMark.vue'
+import BrowserControl from '../components/BrowserControl.vue'
+import BrowserPreview from '../components/BrowserPreview.vue'
 import ChatSidebar from '../components/ChatSidebar.vue'
 import { auth } from '../api'
 import { renderMarkdown } from '../lib/markdown'
@@ -23,6 +25,12 @@ import {
 const router = useRouter()
 const name = ref(auth.name())
 const open = ref(false) // 手机上的侧栏开关
+const browserMode = ref('')
+watch(activeId, () => { browserMode.value = '' })
+watch(() => active.value?.frame, frame => {
+  if (!frame && browserMode.value === 'preview') browserMode.value = ''
+})
+
 const text = ref('')
 const scroller = ref(null)
 const area = ref(null)
@@ -61,6 +69,7 @@ watch(
 
 function submit(value = text.value) {
   if (!value.trim()) return
+  if (pending.value) return
   send(value)
   text.value = ''
   nextTick(() => (area.value.style.height = 'auto'))
@@ -112,7 +121,11 @@ function logout() {
   router.replace('/login')
 }
 
-const onEsc = (e) => e.key === 'Escape' && (open.value = false)
+function onEsc(e) {
+  if (e.key !== 'Escape' || naming.value?.open) return
+  if (open.value) open.value = false
+  else if (browserMode.value === 'preview' || e.target.closest?.('#browser-panel')) browserMode.value = ''
+}
 window.addEventListener('keydown', onEsc)
 onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
 </script>
@@ -138,6 +151,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
           <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
         </button>
         <h1>{{ active?.title || '新对话' }}</h1>
+        <template v-if="!browserMode">
+          <button v-if="active?.frame" class="browser-action" @click="browserMode = 'preview'">查看浏览器</button>
+          <button class="browser-action primary" @click="browserMode = 'control'">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <path d="M14 4v16" />
+            </svg>
+            接管浏览器
+          </button>
+        </template>
       </header>
 
       <div ref="scroller" class="scroll">
@@ -197,6 +220,29 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
       </div>
     </main>
 
+    <aside v-if="browserMode" id="browser-panel" :class="{ watching: browserMode === 'agent' }" aria-label="浏览器">
+      <header class="browser-bar">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" />
+          <ellipse cx="12" cy="12" rx="4" ry="9" />
+          <path d="M3 12h18" />
+        </svg>
+        <strong>浏览器</strong>
+        <span>{{ browserMode === 'preview' ? '只读预览' : browserMode === 'agent' ? 'Agent 操作' : '手动接管' }}</span>
+        <button v-if="browserMode === 'preview'" class="browser-action primary" @click="browserMode = 'control'">接管浏览器</button>
+        <button class="browser-action close-browser" aria-label="关闭浏览器侧栏" title="关闭侧栏" @click="browserMode = ''">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+        </button>
+      </header>
+      <BrowserControl v-if="browserMode !== 'preview'" v-model:mode="browserMode" :bot-id="activeId" />
+      <BrowserPreview
+        v-else-if="active?.frame"
+        :key="[activeId, active.frame.job, active.frame.epoch].join('/')"
+        :bot-id="activeId"
+        :frame="active.frame"
+      />
+    </aside>
+
     <dialog ref="naming" class="dialog" aria-labelledby="naming-title">
       <form @submit.prevent="confirmNew">
         <h2 id="naming-title">给这个 Bot 起个名字</h2>
@@ -228,6 +274,69 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
 .app {
   display: flex;
   height: 100%;
+}
+
+#browser-panel {
+  flex: none;
+  width: min(48vw, 1080px);
+  overflow-y: auto;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+}
+.browser-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+.browser-bar span {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+.browser-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  border-radius: 8px;
+  padding: 5px 10px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+.browser-action:hover { background: var(--panel-2); color: var(--text); }
+.browser-action.primary { background: var(--text); color: var(--bg); font-weight: 600; }
+.browser-action.primary:hover { opacity: .88; }
+.close-browser { padding: 7px; }
+.browser-action svg, .browser-bar svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+@media (min-width: 1024px) {
+  #browser-panel { max-width: calc(100vw - 620px); }
+}
+@media (max-width: 759px) {
+  #browser-panel {
+    position: fixed;
+    inset: 0 0 0 auto;
+    z-index: 20;
+    width: min(100%, 560px);
+    box-shadow: -12px 0 36px #0005;
+  }
+  .app:has(#browser-panel.watching) { flex-direction: column-reverse; }
+  .app:has(#browser-panel.watching) .main { min-height: 0; }
+  #browser-panel.watching { position: static; width: 100%; max-height: 52dvh; box-shadow: none; border-bottom: 1px solid var(--line); }
+  .main .bar { padding-inline: 8px; gap: 4px; }
 }
 
 .scrim {
@@ -278,6 +387,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
 }
 
 .bar {
+  min-height: 52px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -285,6 +395,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
   border-bottom: 1px solid var(--line);
 }
 .bar h1 {
+  flex: 1;
+  min-width: 0;
   font-size: 15px;
   font-weight: 500;
   overflow: hidden;

@@ -74,7 +74,7 @@ async function sendMessage(botId, prompt) {
 
 // 订阅一个 bot 的事件流。只订阅、不触发 agent，所以可以一直连着：
 // 定时任务、别的标签页发的消息，都会从这里推过来。
-// 传入 afterId（或由服务端按 Last-Event-ID 解析）时，服务端先订阅再查库补齐并按 ID 去重，
+// 传入 afterId 时，服务端先订阅再查库补齐并按 ID 去重，
 // 保证先 Send 再 Stream 或断线重连都不会丢消息。
 async function stream(botId, onEvent, signal, { afterId } = {}) {
   const params = new URLSearchParams()
@@ -84,9 +84,6 @@ async function stream(botId, onEvent, signal, { afterId } = {}) {
   const query = params.toString()
   const url = `/api/bot/${botId}/stream${query ? `?${query}` : ''}`
   const headers = { Authorization: `Bearer ${auth.token()}` }
-  if (afterId !== undefined && afterId !== null) {
-    headers['Last-Event-ID'] = String(afterId)
-  }
 
   let res
   try {
@@ -98,10 +95,7 @@ async function stream(botId, onEvent, signal, { afterId } = {}) {
     if (err.name === 'AbortError') throw err
     throw new ApiError(0, '连不上后端，确认 gin 已启动')
   }
-  if (!res.ok) {
-    if (res.status === 401) auth.clear()
-    throw await toApiError(res)
-  }
+  if (!res.ok) throw await toApiError(res)
 
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
@@ -146,6 +140,13 @@ export const api = {
       body: { account, password, check_password: password },
     }),
 
+  async preview(botId, job, epoch, signal) {
+    const response = await fetch(`/api/bot/${botId}/preview/${job}/${epoch}`, {
+      signal, cache: 'no-store', headers: { Authorization: `Bearer ${auth.token()}` },
+    })
+    if (!response.ok || response.headers.get('Content-Type') !== 'image/jpeg') return null
+    return response.blob()
+  },
   sendMessage,
   stream,
   // 一条 bot 就是一个会话。针对单个 bot 的接口路径里带 bot_id，
