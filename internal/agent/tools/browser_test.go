@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"gin-learn/internal/agent/browser"
+	"swift/internal/agent/browser"
 )
 
 func TestRegisterBrowser(t *testing.T) {

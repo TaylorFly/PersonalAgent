@@ -5,9 +5,9 @@ import (
 	"errors"
 	"log/slog"
 
-	"gin-learn/internal/agent"
-	"gin-learn/internal/agent/core"
-	"gin-learn/internal/agent/queue"
+	"swift/internal/agent"
+	"swift/internal/agent/core"
+	"swift/internal/agent/queue"
 )
 
 const maxPendingJobsPerBot = 8

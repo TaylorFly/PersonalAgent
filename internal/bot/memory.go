@@ -8,8 +8,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"gin-learn/internal/agent"
-	"gin-learn/internal/agent/tools"
+	"swift/internal/agent"
+	"swift/internal/agent/tools"
 )
 
 const (

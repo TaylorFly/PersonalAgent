@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"gin-learn/internal/agent/core"
-	"gin-learn/internal/agent/queue"
+	"swift/internal/agent/core"
+	"swift/internal/agent/queue"
 )
 
 const (

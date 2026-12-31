@@ -5,7 +5,7 @@ import (
 	"errors"
 	"log/slog"
 
-	"gin-learn/internal/util"
+	"swift/internal/util"
 
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"

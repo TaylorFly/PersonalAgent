@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"gin-learn/internal/agent/browser"
-	"gin-learn/internal/agent/tools"
-	"gin-learn/internal/config"
-	"gin-learn/internal/user"
-	"gin-learn/internal/util"
+	"swift/internal/agent/browser"
+	"swift/internal/agent/tools"
+	"swift/internal/config"
+	"swift/internal/user"
+	"swift/internal/util"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"

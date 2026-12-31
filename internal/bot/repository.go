@@ -6,8 +6,8 @@ import (
 	"log/slog"
 	"time"
 
-	"gin-learn/internal/agent"
-	"gin-learn/internal/agent/queue"
+	"swift/internal/agent"
+	"swift/internal/agent/queue"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"

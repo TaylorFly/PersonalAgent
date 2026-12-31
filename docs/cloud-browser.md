@@ -12,9 +12,9 @@
 
 ### Docker 部署
 
-1. 使用本机 Linux Docker，从仓库根目录运行服务。服务启动时不检查 UID，建议使用有 Docker 权限的非 root 账号以运行 Chromium 沙箱。宿主机需要支持非特权用户命名空间。使用稳定的 NODE_ID，确保 Docker 和 Go 都能访问通信目录 `/tmp/gin-browser-<节点标识>-slot-<随机 ID>`。不要把 Docker 指向远程主机。
+1. 使用本机 Linux Docker，从仓库根目录运行服务。服务启动时不检查 UID，建议使用有 Docker 权限的非 root 账号以运行 Chromium 沙箱。宿主机需要支持非特权用户命名空间。使用稳定的 NODE_ID，确保 Docker 和 Go 都能访问通信目录 `/tmp/swift-browser-<节点标识>-slot-<随机 ID>`。不要把 Docker 指向远程主机。
 2. 升级前先排空任务并停止旧进程。按顺序执行到 [011 迁移](../migrations/000011_single_process_browser.up.sql)，保留原有加密数据，删除旧的浏览器租约字段。旧版程序回滚前需运行对应的 down 迁移。
-3. 运行 `make browser-test` 构建 `gin-browser:v2` 并在真实 Chromium 中验证本地测试页面。只构建可用 `make browser-image`。程序固定使用该镜像，浏览器服务升级后即使标签相同也需重新构建。
+3. 运行 `make browser-test` 构建 `swift-browser:v2` 并在真实 Chromium 中验证本地测试页面。只构建可用 `make browser-image`。程序固定使用该镜像，浏览器服务升级后即使标签相同也需重新构建。
 4. 以下为单机默认配置。配置变更后重启服务。开发环境重新启动 Vite，生产环境在 frontend 中执行 `npm run build` 后部署产物。
 
 ~~~dotenv
@@ -22,7 +22,7 @@ BROWSER_STATE_KEY=
 ~~~
 
 5. 可先问“你能用浏览器吗，能跟随链接吗？”确认当前能力，再发送“请用浏览器打开 https://example.com/ 并告诉我标题和链接文字”。浏览期间消息列表不应出现操作步骤或截图。有预览时可在右上角点击“查看浏览器”。请勿向聊天框输入密码、带凭证的链接或其他秘密，用户原始消息和最终回答按普通历史保存。
-6. 使用 `docker ps --filter label=gin-learn.browser` 查看实例。最后一个标签页释放后立即删除容器。建议在宿主机的定时器中每分钟运行一次 [reap.sh](../browser-service/reap.sh) 并监控退出码。脚本不自动安装，只清理带本项目浏览器标签且超过绝对截止时间的实例。
+6. 使用 `docker ps --filter label=swift.browser` 查看实例。最后一个标签页释放后立即删除容器。建议在宿主机的定时器中每分钟运行一次 [reap.sh](../browser-service/reap.sh) 并监控退出码。脚本不自动安装，只清理带本项目浏览器标签且超过绝对截止时间的实例。
 
 **浏览器联网**使用 Linux Docker 的 `--network host`。Chromium 直接处理 DNS、TLS、重定向、Cookie、网页资源、WebSocket 和跨域请求。Go 通过每个容器独立的 Unix 套接字发送操作指令、接收快照和同步登录态。
 

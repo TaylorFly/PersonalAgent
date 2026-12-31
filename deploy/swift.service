@@ -1,0 +1,24 @@
+[Unit]
+Description=Swift
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=exec
+User=swift
+Group=swift
+SupplementaryGroups=docker
+WorkingDirectory=/opt/swift
+ExecStart=/opt/swift/current/bin/swift
+Environment=GIN_MODE=release
+Environment=TZ=Asia/Shanghai
+Environment=HTTP_ADDR=127.0.0.1:8080
+Restart=on-failure
+# 等待依赖启动，避免连续快速失败触发 systemd 的启动频率限制。
+RestartSec=5s
+# Docker 需要访问宿主机上的同一路径，不能为后端启用 PrivateTmp。
+PrivateTmp=false
+
+[Install]
+WantedBy=multi-user.target

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"gin-learn/internal/agent/core"
-	"gin-learn/internal/agent/tools"
+	"swift/internal/agent/core"
+	"swift/internal/agent/tools"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"

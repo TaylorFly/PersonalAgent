@@ -6,7 +6,7 @@
         <mxCell id="1" parent="0" />
 
         <!-- 标题 -->
-        <mxCell id="title" value="gin-learn 项目 Bot 核心功能流程图" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=22;fontStyle=1;fontColor=#1A1A1A;" vertex="1" parent="1">
+        <mxCell id="title" value="Swift 项目 Bot 核心功能流程图" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=22;fontStyle=1;fontColor=#1A1A1A;" vertex="1" parent="1">
           <mxGeometry x="500" y="15" width="650" height="40" as="geometry" />
         </mxCell>
 

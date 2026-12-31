@@ -1,4 +1,4 @@
-# Agent 私有工作台
+# Swift 私有工作台
 
 React 19 + Vite，使用 affectUI Clean 组件。进入 `frontend` 后执行 `npm ci` 和 `npm run dev`。默认地址为 http://127.0.0.1:5173，开发服务器将 `/api` 和浏览器 WebSocket 转发到本机 8080 端口。
 

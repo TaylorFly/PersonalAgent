@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"gin-learn/internal/agent"
+	"swift/internal/agent"
 
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"gin-learn/internal/agent/sandbox"
+	"swift/internal/agent/sandbox"
 )
 
 func TestSandboxAcquisitionIsLazy(t *testing.T) {

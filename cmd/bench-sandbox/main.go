@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"gin-learn/internal/agent/sandbox"
-	"gin-learn/internal/storage"
+	"swift/internal/agent/sandbox"
+	"swift/internal/storage"
 )
 
 type stats struct {
@@ -94,7 +94,7 @@ func main() {
 	ossEndpoint := envOr("OSS_ENDPOINT", "127.0.0.1:9000")
 	ossAccess := envOr("OSS_ACCESS_KEY", "minioadmin")
 	ossSecret := envOr("OSS_SECRET_KEY", "minioadmin")
-	ossBucket := envOr("OSS_BUCKET", "gin-learn-workspaces")
+	ossBucket := envOr("OSS_BUCKET", "swift-workspaces")
 
 	ossStore, err := storage.NewOSSStore(ctx, storage.OSSConfig{
 		Endpoint:  ossEndpoint,
@@ -124,15 +124,15 @@ func main() {
 		img, ossEndpoint, ossBucket, *coldRuns, *warmRuns, *payloadKB)
 
 	var (
-		stColdAcquire      stats
-		stColdAcquireExec  stats
-		stWarmAcquire      stats
-		stWarmAcquireExec  stats
-		stHibernate        stats
-		stRestoreAcquire   stats
-		stRestoreAcqExec   stats
-		integrityOK        int
-		runPrefix          = fmt.Sprintf("bench-%d", time.Now().Unix())
+		stColdAcquire     stats
+		stColdAcquireExec stats
+		stWarmAcquire     stats
+		stWarmAcquireExec stats
+		stHibernate       stats
+		stRestoreAcquire  stats
+		stRestoreAcqExec  stats
+		integrityOK       int
+		runPrefix         = fmt.Sprintf("bench-%d", time.Now().Unix())
 	)
 
 	// 准备典型工作区测试数据（32 个文本/代码文件，总计 payloadKB）

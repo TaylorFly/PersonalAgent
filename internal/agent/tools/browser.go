@@ -3,7 +3,7 @@ package tools
 import (
 	"context"
 
-	"gin-learn/internal/agent/browser"
+	"swift/internal/agent/browser"
 )
 
 // RegisterBrowser 将浏览器工具注册到 reg。do 由 Worker 提供，接收页面操作、参数值和控件编号。

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	"gin-learn/internal/agent/browser"
-	"gin-learn/internal/util"
+	"swift/internal/agent/browser"
+	"swift/internal/util"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"

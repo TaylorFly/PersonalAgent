@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"gin-learn/internal/agent"
-	"gin-learn/internal/agent/core"
+	"swift/internal/agent"
+	"swift/internal/agent/core"
 
 	"github.com/openai/openai-go/v3"
 )

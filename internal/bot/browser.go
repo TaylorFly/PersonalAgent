@@ -6,17 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"gin-learn/internal/agent/browser"
-	"gin-learn/internal/agent/core"
-	"gin-learn/internal/agent/tools"
-	"gin-learn/internal/middleware"
+	"swift/internal/agent/browser"
+	"swift/internal/agent/core"
+	"swift/internal/agent/tools"
+	"swift/internal/middleware"
 
 	"github.com/gin-gonic/gin"
 	"github.com/openai/openai-go/v3"
@@ -228,9 +227,7 @@ func (w *Worker) registerBrowser(ctx context.Context, job *BotJob, reg *tools.Re
 		case page != owned:
 			return tools.Result{}, browser.ErrBusy
 		}
-		slog.Info("page.Do.Paramters", "ref", ref, "op", op, "value", value)
 		snapshot, err := page.tab.Do(call, op, value, ref)
-		slog.Info("page.Do.Result", "content", snapshot.Text)
 		result := tools.Result{Text: snapshot.Text}
 		if snapshot.MarkedImage != "" {
 			result.ImageURL = "data:image/jpeg;base64," + snapshot.MarkedImage

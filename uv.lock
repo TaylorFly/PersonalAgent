@@ -135,7 +135,7 @@ wheels = [
 ]
 
 [[package]]
-name = "gin-learn"
+name = "swift"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

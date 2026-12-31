@@ -10,10 +10,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"gin-learn/internal/agent/browser"
-	"gin-learn/internal/agent/core"
-	"gin-learn/internal/agent/tools"
 	"github.com/openai/openai-go/v3"
+	"swift/internal/agent/browser"
+	"swift/internal/agent/core"
+	"swift/internal/agent/tools"
 )
 
 type browserHistory struct{ Store }

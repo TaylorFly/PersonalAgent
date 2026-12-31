@@ -1,10 +1,10 @@
 package router
 
 import (
-	"gin-learn/internal/bot"
-	"gin-learn/internal/middleware"
-	"gin-learn/internal/user"
-	"gin-learn/internal/util"
+	"swift/internal/bot"
+	"swift/internal/middleware"
+	"swift/internal/user"
+	"swift/internal/util"
 
 	"github.com/gin-gonic/gin"
 )
@@ -18,6 +18,9 @@ type Deps struct {
 
 func NewRouter(deps *Deps) *gin.Engine {
 	r := gin.Default()
+	r.GET("/api/healthz", func(c *gin.Context) {
+		c.JSON(200, gin.H{"status": "ok"})
+	})
 	r.GET("/api/browser/control", deps.Bot.BrowserControl(deps.Manager))
 
 	user := r.Group("/api/user")

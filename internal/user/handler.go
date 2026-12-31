@@ -2,7 +2,7 @@ package user
 
 import (
 	"errors"
-	"gin-learn/internal/middleware"
+	"swift/internal/middleware"
 
 	"github.com/gin-gonic/gin"
 )

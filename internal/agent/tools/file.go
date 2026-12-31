@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"gin-learn/internal/agent/sandbox"
+	"swift/internal/agent/sandbox"
 )
 
 // 文件工具全部在容器里执行（每条都是一次 docker exec），宿主机不碰任何文件。

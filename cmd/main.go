@@ -4,25 +4,26 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"gin-learn/internal/agent"
-	"gin-learn/internal/agent/browser"
-	"gin-learn/internal/agent/core"
-	"gin-learn/internal/agent/queue"
-	"gin-learn/internal/agent/sandbox"
-	"gin-learn/internal/bot"
-	"gin-learn/internal/cluster"
-	"gin-learn/internal/config"
-	"gin-learn/internal/router"
-	"gin-learn/internal/storage"
-	"gin-learn/internal/telegram"
-	"gin-learn/internal/user"
-	"gin-learn/internal/util"
+	"swift/internal/agent"
+	"swift/internal/agent/browser"
+	"swift/internal/agent/core"
+	"swift/internal/agent/queue"
+	"swift/internal/agent/sandbox"
+	"swift/internal/bot"
+	"swift/internal/cluster"
+	"swift/internal/config"
+	"swift/internal/router"
+	"swift/internal/storage"
+	"swift/internal/telegram"
+	"swift/internal/user"
+	"swift/internal/util"
 
 	"github.com/redis/go-redis/v9"
 	"gorm.io/driver/mysql"
@@ -31,11 +32,11 @@ import (
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{AddSource: true})))
-
 	if err := run(); err != nil {
 		slog.Error("服务异常退出", "err", err)
 		os.Exit(1)
 	}
+	slog.Info("服务已停止")
 }
 
 func run() error {
@@ -165,6 +166,8 @@ func run() error {
 	srv := &http.Server{
 		Addr:    cfg.HTTPAddr,
 		Handler: r,
+		// 退出时取消 SSE 等长连接请求，避免 Shutdown 一直等待。
+		BaseContext: func(net.Listener) context.Context { return rootCtx },
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -183,6 +186,8 @@ func run() error {
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			slog.Warn("HTTP 服务优雅关闭失败", "err", err)
+		} else {
+			slog.Info("HTTP 服务已关闭")
 		}
 		return nil
 	}

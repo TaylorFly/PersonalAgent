@@ -3,14 +3,14 @@ package bot
 import (
 	"context"
 	"errors"
-	"gin-learn/internal/agent/core"
-	"gin-learn/internal/agent/queue"
-	"gin-learn/internal/middleware"
 	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"swift/internal/agent/core"
+	"swift/internal/agent/queue"
+	"swift/internal/middleware"
 
 	"github.com/gin-contrib/sse"
 	"github.com/gin-gonic/gin"

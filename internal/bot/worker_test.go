@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"gin-learn/internal/agent/core"
-	"gin-learn/internal/agent/queue"
+	"swift/internal/agent/core"
+	"swift/internal/agent/queue"
 )
 
 func TestIsBrowserToolEvent(t *testing.T) {
@@ -294,9 +294,9 @@ type fakeServiceStore struct {
 	historySince func(ctx context.Context, botID, afterID int64) ([]ChatHistory, error)
 }
 
-func (f *fakeServiceStore) CreateBot(context.Context, *Bot) error            { return nil }
-func (f *fakeServiceStore) ListBots(context.Context, int64) ([]*Bot, error)  { return nil, nil }
-func (f *fakeServiceStore) RemoveBot(context.Context, int64, int64) error    { return nil }
+func (f *fakeServiceStore) CreateBot(context.Context, *Bot) error           { return nil }
+func (f *fakeServiceStore) ListBots(context.Context, int64) ([]*Bot, error) { return nil, nil }
+func (f *fakeServiceStore) RemoveBot(context.Context, int64, int64) error   { return nil }
 func (f *fakeServiceStore) ListHistory(context.Context, int64, int) ([]ChatHistory, error) {
 	return append([]ChatHistory(nil), f.history...), nil
 }

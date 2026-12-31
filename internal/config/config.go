@@ -103,7 +103,7 @@ func Load() (*Config, error) {
 			Endpoint:  envOr("OSS_ENDPOINT", "127.0.0.1:9000"),
 			AccessKey: envOr("OSS_ACCESS_KEY", "minioadmin"),
 			SecretKey: envOr("OSS_SECRET_KEY", "minioadmin"),
-			Bucket:    envOr("OSS_BUCKET", "gin-learn-workspaces"),
+			Bucket:    envOr("OSS_BUCKET", "swift-workspaces"),
 			UseSSL:    envBool("OSS_USE_SSL", false),
 		},
 		OpenAI: OpenAIConfig{

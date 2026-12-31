@@ -12,11 +12,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gin-learn/internal/agent"
-	"gin-learn/internal/agent/core"
-	"gin-learn/internal/agent/queue"
-	"gin-learn/internal/agent/sandbox"
-	"gin-learn/internal/agent/tools"
+	"swift/internal/agent"
+	"swift/internal/agent/core"
+	"swift/internal/agent/queue"
+	"swift/internal/agent/sandbox"
+	"swift/internal/agent/tools"
 )
 
 const (

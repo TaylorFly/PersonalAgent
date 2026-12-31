@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"gin-learn/internal/agent/browser"
-	"gin-learn/internal/config"
-	"gin-learn/internal/user"
+	"swift/internal/agent/browser"
+	"swift/internal/config"
+	"swift/internal/user"
 
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"gin-learn/internal/agent/core"
+	"swift/internal/agent/core"
 )
 
 type recordedCall struct {

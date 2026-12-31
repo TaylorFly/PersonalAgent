@@ -32,7 +32,7 @@ export function Brand() {
   }
   const label = dark ? '切换到浅色模式' : '切换到深色模式'
   return <div className="brand">
-    <img src="/favicon.svg" alt="" width="32" height="32" />Agent
+    <img src="/favicon.svg" alt="" width="32" height="32" />Swift
     <Button variant="ghost" aria-label={label} title={label} onClick={toggle} icon={<Icon name={dark ? 'sun' : 'moon'} />} />
   </div>
 }

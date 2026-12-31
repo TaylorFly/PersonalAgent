@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"gin-learn/internal/agent/queue"
+	"swift/internal/agent/queue"
 
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"

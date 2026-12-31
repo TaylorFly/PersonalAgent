@@ -5,14 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"gin-learn/internal/agent/core"
-	"gin-learn/internal/middleware"
+	"swift/internal/agent/core"
+	"swift/internal/middleware"
 
 	"github.com/gin-gonic/gin"
 )
@@ -78,6 +79,39 @@ func newTestBotRouter(h *BotHandler) *gin.Engine {
 	owned.GET("/stream", h.Stream)
 	owned.POST("/send", h.Send)
 	return r
+}
+
+func TestStreamStopsWhenServerContextCanceled(t *testing.T) {
+	serverCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+
+	h := NewBotHandler(nil, core.NewEventBus(nil), nil)
+	ts := httptest.NewUnstartedServer(newTestBotRouter(h))
+	ts.Config.BaseContext = func(net.Listener) context.Context { return serverCtx }
+	ts.Start()
+	defer ts.Close()
+
+	client := ts.Client()
+	client.Timeout = 3 * time.Second
+	resp, err := client.Get(ts.URL + "/api/bot/9/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	// 客户端保持连接，停机信号必须让服务端主动结束 SSE。
+	stop()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := ts.Config.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("open SSE blocked shutdown: %v", err)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("SSE did not end cleanly: %v", err)
+	}
 }
 
 func TestStreamBackfillsSendBeforeStreamAndDeduplicatesOverlap(t *testing.T) {

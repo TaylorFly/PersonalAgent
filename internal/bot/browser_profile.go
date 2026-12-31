@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 
-	"gin-learn/internal/agent/browser"
+	"swift/internal/agent/browser"
 )
 
 // One instance per active BrowserContext. Its tabs share the last saved state.

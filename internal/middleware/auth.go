@@ -2,9 +2,9 @@ package middleware
 
 import (
 	"errors"
-	"gin-learn/internal/util"
 	"net/http"
 	"strings"
+	"swift/internal/util"
 
 	"github.com/gin-gonic/gin"
 )

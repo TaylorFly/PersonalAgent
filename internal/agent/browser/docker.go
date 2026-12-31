@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const browserImage = "gin-browser:v2"
+const browserImage = "swift-browser:v2"
 
 //go:embed seccomp.json
 var seccompProfile []byte
@@ -36,8 +36,8 @@ func docker(ctx context.Context, args ...string) (string, error) {
 // NewManager 会清理 node 上次运行遗留的容器，同一节点只应启动一个管理进程。
 func NewManager(ctx context.Context, node string) (*Manager, error) {
 	tag := fmt.Sprintf("%x", sha256.Sum256([]byte(node)))[:12]
-	label := fmt.Sprintf("gin-learn.browser=%s-%d", tag, os.Getuid())
-	dirPrefix := "/tmp/gin-browser-" + tag + "-slot-"
+	label := fmt.Sprintf("swift.browser=%s-%d", tag, os.Getuid())
+	dirPrefix := "/tmp/swift-browser-" + tag + "-slot-"
 
 	// 清理容器，使用docker ps -aq查询，清理残留的文件夹
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -62,7 +62,7 @@ func NewManager(ctx context.Context, node string) (*Manager, error) {
 		id := sessionID()
 		return &container{
 			dir:   dirPrefix + id,
-			name:  "gin-browser-" + id,
+			name:  "swift-browser-" + id,
 			label: label,
 		}
 	}
@@ -91,7 +91,7 @@ func (d *container) start(ctx context.Context) error {
 		"run", "-d", "--rm", "--init", "--pull=never",
 		"--name=" + d.name, "--network=host",
 		"--label=" + d.label,
-		fmt.Sprintf("--label=gin-learn.expires=%d", time.Now().Add(26*time.Minute).Unix()),
+		fmt.Sprintf("--label=swift.expires=%d", time.Now().Add(26*time.Minute).Unix()),
 
 		// 宿主机的通信目录权限为 0700，容器需要以同一用户创建套接字。
 		fmt.Sprintf("--user=%d:%d", os.Getuid(), os.Getgid()),
