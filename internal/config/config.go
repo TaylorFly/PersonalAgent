@@ -3,7 +3,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -68,15 +67,10 @@ type WorkerConfig struct {
 	IdleTimeout time.Duration
 }
 
-// Load 启动时优先使用工作目录的 .env，避免终端之前导出的旧值覆盖文件中的修改。
+// Load 加载环境变量；工作目录存在 .env 时补齐未设置的项（已有进程环境变量优先）。
 func Load() (*Config, error) {
-	if err := godotenv.Overload(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		var pathErr *os.PathError
-		if errors.As(err, &pathErr) {
-			return nil, fmt.Errorf("读取 .env 失败: %w", err)
-		}
-		// 解析器的报错可能包含密钥原文。
-		return nil, errors.New(".env 格式错误，请检查变量名、等号和引号")
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("读取或解析 .env 失败，请检查文件权限与格式")
 	}
 
 	var missing []string
@@ -127,8 +121,8 @@ func Load() (*Config, error) {
 		Telegram: TelegramConfig{
 			Token:          strings.TrimSpace(os.Getenv("TG_BOT_TOKEN")),
 			AllowedChatIDs: envInt64List("TG_ALLOWED_CHAT_IDS"),
-			UserID:         envInt64("TG_USER_ID", 0),
-			BotID:          envInt64("TG_BOT_ID", 0),
+			UserID:         int64(envInt("TG_USER_ID", 0)),
+			BotID:          int64(envInt("TG_BOT_ID", 0)),
 		},
 	}
 
@@ -146,85 +140,41 @@ func envOr(key, fallback string) string {
 }
 
 func envInt(key string, fallback int) int {
-	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
-		return fallback
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil {
+		return n
 	}
-	n, err := strconv.Atoi(raw)
-	if err != nil {
-		slog.Warn("环境变量整数格式不合法，使用默认值", "key", key, "value", raw, "default", fallback, "err", err)
-		return fallback
-	}
-	return n
-}
-
-func envInt64(key string, fallback int64) int64 {
-	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
-		return fallback
-	}
-	n, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		slog.Warn("环境变量整数格式不合法，使用默认值", "key", key, "value", raw, "default", fallback, "err", err)
-		return fallback
-	}
-	return n
-}
-
-func envInt64List(key string) []int64 {
-	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
-		return nil
-	}
-	var out []int64
-	for part := range strings.SplitSeq(raw, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		n, err := strconv.ParseInt(part, 10, 64)
-		if err != nil {
-			slog.Warn("环境变量整数列表项不合法，已跳过", "key", key, "item", part, "err", err)
-			continue
-		}
-		out = append(out, n)
-	}
-	return out
+	return fallback
 }
 
 func envPositiveInt(key string, fallback int) int {
-	n := envInt(key, fallback)
-	if n <= 0 {
-		slog.Warn("环境变量必须大于零，使用默认值", "key", key, "value", n, "default", fallback)
-		return fallback
+	if n := envInt(key, fallback); n > 0 {
+		return n
 	}
-	return n
+	return fallback
 }
 
 func envBool(key string, fallback bool) bool {
-	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
-		return fallback
+	if b, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(key))); err == nil {
+		return b
 	}
-	b, err := strconv.ParseBool(raw)
-	if err != nil {
-		slog.Warn("环境变量布尔格式不合法，使用默认值", "key", key, "value", raw, "default", fallback, "err", err)
-		return fallback
-	}
-	return b
+	return fallback
 }
 
 func envPositiveDuration(key string, fallback time.Duration) time.Duration {
-	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
-		return fallback
+	if d, err := time.ParseDuration(strings.TrimSpace(os.Getenv(key))); err == nil && d > 0 {
+		return d
 	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		slog.Warn("环境变量时长格式不合法，使用默认值", "key", key, "value", raw, "default", fallback, "err", err)
-		return fallback
+	return fallback
+}
+
+func envInt64List(key string) []int64 {
+	var out []int64
+	for part := range strings.SplitSeq(os.Getenv(key), ",") {
+		if n, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {
+			out = append(out, n)
+		}
 	}
-	return d
+	return out
 }
 
 func resolveNodeID() string {

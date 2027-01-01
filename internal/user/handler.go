@@ -18,8 +18,12 @@ func NewUserHandler(s *UserService) *UserHandler {
 func (h *UserHandler) GetByID(c *gin.Context) {
 	id := middleware.UserID(c)
 	user, err := h.s.GetByID(c.Request.Context(), id)
-	if errors.Is(err, ErrUserNotFound) {
-		c.JSON(400, gin.H{"error": "user not found"})
+	if err != nil {
+		if errors.Is(err, ErrUserNotFound) {
+			c.JSON(404, gin.H{"error": "user not found"})
+			return
+		}
+		c.JSON(500, gin.H{"error": "internal error"})
 		return
 	}
 	c.JSON(200, user)

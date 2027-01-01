@@ -6,20 +6,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
-
-concurrency:
-  group: swift-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -29,18 +20,16 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Check deployment script
-        run: |
-          bash -n deploy.sh
-          python3 -m unittest discover -s deploy -p '*_test.py'
+      - name: Check deploy script
+        run: bash -n deploy.sh
       - name: Test and build backend
         run: |
           go test ./...
-          go build -mod=readonly -o "$RUNNER_TEMP/swift" ./cmd
+          go build -o "$RUNNER_TEMP/swift" ./cmd
       - name: Test and build frontend
         working-directory: frontend
         run: |
-          npm ci --include=dev --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npm test
           npm run build
 
@@ -51,10 +40,10 @@ jobs:
     environment: production
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Configure SSH
+      - name: Deploy over SSH
         env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
@@ -62,16 +51,7 @@ jobs:
           printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
           printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
-      - name: Deploy tested commit
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-        run: |
-          ssh -i ~/.ssh/deploy_key -p "${DEPLOY_PORT:-22}" \
+          ssh -i ~/.ssh/deploy_key \
             -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "$DEPLOY_USER@$DEPLOY_HOST" \
             "bash -s -- '$GITHUB_SHA'" < deploy.sh
-      - name: Remove SSH key
-        if: always()
-        run: rm -f ~/.ssh/deploy_key

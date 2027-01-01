@@ -18,16 +18,10 @@ func UserID(ctx *gin.Context) int64 {
 }
 
 func extractBearerToken(manager *util.Manager, c *gin.Context) (int64, error) {
-	authHeader := c.Request.Header.Get("Authorization")
-	if authHeader == "" {
+	token, ok := strings.CutPrefix(c.Request.Header.Get("Authorization"), "Bearer ")
+	if !ok || token == "" {
 		return 0, UnauthorizedError
 	}
-
-	bearerToken := strings.Split(authHeader, " ")
-	if len(bearerToken) != 2 {
-		return 0, UnauthorizedError
-	}
-	token := bearerToken[1]
 	id, err := manager.Verify(token)
 	if err != nil {
 		return 0, UnauthorizedError

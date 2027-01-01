@@ -131,10 +131,6 @@ func rowsToVOs(botID int64, rows []ChatHistory) ([]core.ChatEventVO, error) {
 			return nil, err
 		}
 		if vo != nil {
-			vo.ID = row.ID
-			vo.BotID = botID
-			vo.Source = row.Source
-			vo.At = row.CreatedAt
 			vos = append(vos, *vo)
 		}
 	}

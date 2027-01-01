@@ -57,13 +57,12 @@ func (q *Queue) Wake(botID int64) {
 		q.lanes[botID] = ch
 		go q.lane(botID, ch)
 	}
-	q.mu.Unlock()
-
-	// 自动合并，缓冲区大小为1，如果塞不下则 default
+	// 锁内非阻塞投递，避免 lane 退出删 map 与投递之间产生丢信号竞态。
 	select {
 	case ch <- struct{}{}:
 	default:
 	}
+	q.mu.Unlock()
 }
 
 // Cancel 掐断某个 bot 正在跑的那条（用户点"停止"），排队中的不动。

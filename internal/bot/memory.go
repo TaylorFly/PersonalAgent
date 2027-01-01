@@ -92,9 +92,6 @@ func newMemoryRegistry(store memoryStore, userID int64) *tools.Registry {
 }
 
 func addMemory(ctx context.Context, store memoryStore, userID int64, in addMemoryArgs) (string, error) {
-	if store == nil || userID <= 0 {
-		return "", errors.New("记忆存储不可用")
-	}
 	kind := strings.TrimSpace(in.Kind)
 	if kind != agent.MemoryKindUser && kind != agent.MemoryKindMemory {
 		return "", fmt.Errorf("kind 只支持 %q 或 %q", agent.MemoryKindUser, agent.MemoryKindMemory)
@@ -131,9 +128,6 @@ func addMemory(ctx context.Context, store memoryStore, userID int64, in addMemor
 }
 
 func updateMemory(ctx context.Context, store memoryStore, userID int64, in updateMemoryArgs) (string, error) {
-	if store == nil || userID <= 0 {
-		return "", errors.New("记忆存储不可用")
-	}
 	if in.ID <= 0 {
 		return "", errors.New("id 必须大于 0")
 	}
@@ -154,9 +148,6 @@ func updateMemory(ctx context.Context, store memoryStore, userID int64, in updat
 }
 
 func deleteMemory(ctx context.Context, store memoryStore, userID int64, in deleteMemoryArgs) (string, error) {
-	if store == nil || userID <= 0 {
-		return "", errors.New("记忆存储不可用")
-	}
 	if in.ID <= 0 {
 		return "", errors.New("id 必须大于 0")
 	}
@@ -173,9 +164,6 @@ func deleteMemory(ctx context.Context, store memoryStore, userID int64, in delet
 }
 
 func updateSoul(ctx context.Context, store memoryStore, userID int64, in updateSoulArgs) (string, error) {
-	if store == nil || userID <= 0 {
-		return "", errors.New("记忆存储不可用")
-	}
 	content, err := validateMemoryContent(in.Content, maxSoulRunes)
 	if err != nil {
 		return "", err

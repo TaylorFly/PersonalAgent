@@ -10,7 +10,7 @@ User=swift
 Group=swift
 SupplementaryGroups=docker
 WorkingDirectory=/opt/swift
-ExecStart=/opt/swift/current/bin/swift
+ExecStart=/opt/swift/repo/bin/swift
 Environment=GIN_MODE=release
 Environment=TZ=Asia/Shanghai
 Environment=HTTP_ADDR=127.0.0.1:8080

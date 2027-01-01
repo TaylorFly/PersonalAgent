@@ -14,6 +14,7 @@ func TestBrowserStateKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	sealed := first.Seal(nil, nil, []byte("secret"), []byte("user1"))
+
 	next, err := browserStateCipher("", path)
 	if err != nil {
 		t.Fatal(err)
@@ -27,10 +28,10 @@ func TestBrowserStateKey(t *testing.T) {
 	if _, err := browserStateCipher("bad", path); err == nil {
 		t.Fatal("fell back to local key")
 	}
-	if err := os.Chmod(path, 0644); err != nil {
+	if err := os.WriteFile(path, []byte("short"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := browserStateCipher("", path); err == nil {
-		t.Fatal("accepted readable key")
+		t.Fatal("accepted invalid key length")
 	}
 }

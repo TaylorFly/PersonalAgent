@@ -107,7 +107,7 @@ func (a *Agent) Run(ctx context.Context, runSpec RunSpec, emit Emit) error {
 		// 只用于下一次请求，避免旧编号干扰后续操作。
 		messages := prompts
 		if len(images) > 0 {
-			messages = append(messages, openai.UserMessage(images))
+			messages = append(prompts[:len(prompts):len(prompts)], openai.UserMessage(images))
 			images = nil
 		}
 

@@ -221,8 +221,6 @@ func (h *BotHandler) Send(c *gin.Context) {
 	switch {
 	case errors.Is(err, queue.ErrBusy):
 		c.JSON(429, gin.H{"error": "上一条还在跑，请稍后再发"})
-	case errors.Is(err, ErrBotNotFound):
-		c.JSON(404, gin.H{"error": err.Error()})
 	case err != nil:
 		c.JSON(400, gin.H{"error": err.Error()})
 	default:
@@ -234,13 +232,9 @@ func (h *BotHandler) Send(c *gin.Context) {
 func (h *BotHandler) Stop(c *gin.Context) {
 	botID := middleware.BotID(c)
 	userID := middleware.UserID(c)
-	err := h.service.Stop(c.Request.Context(), userID, botID)
-	switch {
-	case errors.Is(err, ErrBotNotFound):
-		c.JSON(404, gin.H{"error": err.Error()})
-	case err != nil:
+	if err := h.service.Stop(c.Request.Context(), userID, botID); err != nil {
 		c.JSON(400, gin.H{"error": err.Error()})
-	default:
-		c.Status(202)
+		return
 	}
+	c.Status(202)
 }

@@ -14,11 +14,14 @@ func setupConfigEnv(t *testing.T) {
 	}
 }
 
-func TestDotEnvOverridesExportedValuesOnRestart(t *testing.T) {
+func TestDotEnvFillsMissingValuesWithoutOverridingEnv(t *testing.T) {
 	setupConfigEnv(t)
-	t.Setenv("TAVILY_SEARCH_API_KEY", "old-key")
-	const file = `OPENAI_MODEL="from file"
-TAVILY_SEARCH_API_KEY=test-key
+	t.Setenv("OPENAI_MODEL", "from-env")
+	t.Setenv("TAVILY_SEARCH_API_KEY", "")
+	_ = os.Unsetenv("TAVILY_SEARCH_API_KEY")
+
+	const file = `OPENAI_MODEL="from-file"
+TAVILY_SEARCH_API_KEY=from-file-key
 `
 	if err := os.WriteFile(".env", []byte(file), 0600); err != nil {
 		t.Fatal(err)
@@ -27,11 +30,11 @@ TAVILY_SEARCH_API_KEY=test-key
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.TavilySearchAPIKey != "test-key" {
-		t.Fatal("expected Tavily key from .env")
+	if cfg.OpenAI.Model != "from-env" {
+		t.Fatalf("process env should override .env, got %q", cfg.OpenAI.Model)
 	}
-	if cfg.OpenAI.Model != "from file" || cfg.OpenAI.APIKey != "test" {
-		t.Fatal("expected file values with environment fallback for missing keys")
+	if cfg.TavilySearchAPIKey != "from-file-key" {
+		t.Fatalf("expected missing key from .env, got %q", cfg.TavilySearchAPIKey)
 	}
 }
 

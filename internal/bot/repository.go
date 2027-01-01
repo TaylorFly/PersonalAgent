@@ -57,7 +57,7 @@ func (repo *BotRepository) ListBots(ctx context.Context, userID int64) ([]*Bot, 
 		Find(&bots).Error
 	if err != nil {
 		slog.Error("查询 bot 列表失败", "userID", userID, "err", err)
-		return []*Bot{}, ErrBotNotFound
+		return nil, err
 	}
 	return bots, nil
 }
@@ -408,37 +408,27 @@ func (repo *BotRepository) ListActionableBotIDs(ctx context.Context, now, staleP
 
 // UpsertUserSoul 在 user_memories 中写入或更新用户的唯一 soul 记录。
 func (repo *BotRepository) UpsertUserSoul(ctx context.Context, userID int64, content string) error {
-	return repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var rows []UserMemory
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("user_id = ? AND kind = ?", userID, agent.MemoryKindSoul).
-			Order("id asc").
-			Find(&rows).Error; err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			return tx.Create(&UserMemory{
-				UserID:  userID,
-				Kind:    agent.MemoryKindSoul,
-				Content: content,
-			}).Error
-		}
-		if rows[0].Content != content {
-			if err := tx.Model(&UserMemory{}).
-				Where("id = ?", rows[0].ID).
-				Update("content", content).Error; err != nil {
-				return err
-			}
-		}
-		if len(rows) > 1 {
-			extraIDs := make([]int64, 0, len(rows)-1)
-			for _, r := range rows[1:] {
-				extraIDs = append(extraIDs, r.ID)
-			}
-			return tx.Where("id IN ?", extraIDs).Delete(&UserMemory{}).Error
-		}
+	var existing UserMemory
+	err := repo.db.WithContext(ctx).
+		Where("user_id = ? AND kind = ?", userID, agent.MemoryKindSoul).
+		Take(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return repo.db.WithContext(ctx).Create(&UserMemory{
+			UserID:  userID,
+			Kind:    agent.MemoryKindSoul,
+			Content: content,
+		}).Error
+	}
+	if err != nil {
+		return err
+	}
+	if existing.Content == content {
 		return nil
-	})
+	}
+	return repo.db.WithContext(ctx).
+		Model(&UserMemory{}).
+		Where("id = ?", existing.ID).
+		Update("content", content).Error
 }
 
 // ListUserMemories 按 id 正序返回用户的所有长期记忆记录（含 soul、user、memory 三类）。

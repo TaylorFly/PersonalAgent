@@ -8,11 +8,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
-// All workers sharing a database must use the same key. A single-node install
-// can keep a separate key outside the sandbox workspaces.
+// BrowserStateCipher 返回用于加密用户浏览器状态的 AES-256-GCM 实例。
+// 多节点共享数据库时应配置相同的 BROWSER_STATE_KEY；单机留空则自动生成本地密钥。
 func BrowserStateCipher() (cipher.AEAD, error) {
 	return browserStateCipher(os.Getenv("BROWSER_STATE_KEY"), "data/browser-state.key")
 }
@@ -39,35 +38,25 @@ func browserStateCipher(encoded, path string) (cipher.AEAD, error) {
 }
 
 func localBrowserKey(path string) ([]byte, error) {
-	dir := filepath.Dir(path)
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		if err = os.MkdirAll(dir, 0700); err != nil {
+	key, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return nil, err
 		}
-		// Publish a complete 0600 file without overwriting a concurrent creator.
-		f, err := os.CreateTemp(dir, ".browser-key-*")
-		if err != nil {
+		key = make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
 			return nil, err
 		}
-		defer os.Remove(f.Name())
-		key := make([]byte, 32)
-		rand.Read(key)
-		_, err = f.Write(key)
-		if closeErr := f.Close(); err != nil {
-			return nil, err
-		} else if closeErr != nil {
-			return nil, closeErr
-		}
-		if err = os.Link(f.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		if err := os.WriteFile(path, key, 0600); err != nil {
 			return nil, err
 		}
+		return key, nil
 	}
-	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() != 32 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Getuid() {
-		return nil, errors.New("浏览器本地密钥应为仅属主可读写的 32 字节文件")
+	if len(key) != 32 {
+		return nil, errors.New("浏览器本地密钥必须为 32 字节")
 	}
-	return os.ReadFile(path)
+	return key, nil
 }
