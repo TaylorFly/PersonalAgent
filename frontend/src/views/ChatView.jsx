@@ -4,6 +4,7 @@ import { useChat } from '../lib/chat'
 import { renderMarkdown } from '../lib/markdown'
 import { Brand, Icon } from '../components/Brand'
 import BrowserPanel from '../components/BrowserPanel'
+import ManageDrawer from '../components/ManageDrawer'
 import { Button } from '../components/ui/button-clean'
 import { TextField } from '../components/ui/text-field-clean'
 import { MessageActions } from '../components/ui/message-actions-clean'
@@ -99,6 +100,7 @@ function Messages({ messages, pending }) {
 export default function ChatView() {
   const { sessions, active, loading, creating, notice, select, create, remove, send, stop } = useChat()
   const [mode, setMode] = useState('')
+  const [drawer, setDrawer] = useState('')
   const [open, setOpen] = useState(false)
   const [nameError, setNameError] = useState('')
   const [text, setText] = useState('')
@@ -111,12 +113,13 @@ export default function ChatView() {
   useEffect(() => {
     function esc(e) {
       if (e.key !== 'Escape' || dialog.current.open) return
-      if (open) setOpen(false)
+      if (drawer) setDrawer('')
+      else if (open) setOpen(false)
       else if (mode === 'preview' || e.target.closest?.('#browser-panel')) setMode('')
     }
     window.addEventListener('keydown', esc)
     return () => window.removeEventListener('keydown', esc)
-  }, [open, mode])
+  }, [drawer, open, mode])
 
   useLayoutEffect(() => {
     scroll.current.scrollTop = scroll.current.scrollHeight
@@ -186,6 +189,8 @@ export default function ChatView() {
       <header>
         <button className="menu" aria-label="打开侧栏" aria-expanded={open} onClick={() => setOpen(true)}><Icon name="menu" /></button>
         <h1>{active ? active.title : 'Swift 概览'}</h1>
+        <Button variant="ghost" icon={<Icon name="clock" />} onClick={() => setDrawer('tasks')}>定时</Button>
+        <Button variant="ghost" icon={<Icon name="memory" />} onClick={() => setDrawer('memories')}>记忆</Button>
         {active && !mode && active.frame && <Button variant="ghost" onClick={() => setMode('preview')}>查看浏览器</Button>}
         {active && !mode && <Button variant="secondary" disabled={loading} icon={<Icon name="browser" />} onClick={() => setMode('control')}>接管浏览器</Button>}
       </header>
@@ -221,6 +226,7 @@ export default function ChatView() {
       </div>
     </main>
     {active && mode && (mode !== 'preview' || active.frame) && <BrowserPanel key={active.id} botId={active.id} mode={mode} setMode={setMode} frame={active.frame} />}
+    {drawer && <ManageDrawer tab={drawer} setTab={setDrawer} onClose={() => setDrawer('')} sessions={sessions} activeId={active?.id || ''} />}
     <dialog ref={dialog} aria-labelledby="dialog-title">
       <form onSubmit={confirmNew}>
         <h2 id="dialog-title">新建对话</h2>

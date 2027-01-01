@@ -6,6 +6,7 @@ import (
 
 	"swift/internal/agent"
 	"swift/internal/agent/core"
+	botbrowser "swift/internal/bot/browser"
 
 	"github.com/openai/openai-go/v3"
 )
@@ -77,7 +78,7 @@ func rowToVO(row ChatHistory) (*core.ChatEventVO, error) {
 	case RoleUser:
 		vo = &core.ChatEventVO{Type: core.EventUser, Payload: truncatePayload(row.Content)}
 	case RoleTool:
-		vo = &core.ChatEventVO{Type: core.EventToolResult, Browser: isBrowserRow(row), Payload: truncatePayload(row.Content)}
+		vo = &core.ChatEventVO{Type: core.EventToolResult, Browser: botbrowser.IsPayload(row.Payload), Payload: truncatePayload(row.Content)}
 	case RoleAssistant:
 		payload, err := parseAssistantToolCalls(row)
 		if err != nil {

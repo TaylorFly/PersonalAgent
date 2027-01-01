@@ -1,4 +1,4 @@
-package bot
+package browser
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"swift/internal/agent/browser"
+	agentbrowser "swift/internal/agent/browser"
 	"swift/internal/agent/tools"
 	"swift/internal/config"
 	"swift/internal/user"
@@ -34,7 +34,7 @@ func controlServer(t *testing.T, b *Browsing) (*util.Manager, func(string, int64
 		t.Fatal(err)
 	}
 	r := gin.New()
-	r.GET("/control", NewBotHandler(nil, nil, b).BrowserControl(auth))
+	r.GET("/control", b.Control(auth))
 	server := httptest.NewServer(r)
 	t.Cleanup(server.Close)
 	return auth, func(token string, bot int64) *websocket.Conn {
@@ -99,23 +99,30 @@ func TestBrowserControlMySQL(t *testing.T) {
 	u := user.User{Account: rand.Text(), Password: "test"}
 	check(db.Create(&u).Error)
 	defer db.Delete(&u)
-	bot := Bot{UserID: u.ID, Name: rand.Text()}
-	check(db.Create(&bot).Error)
+
+	var botRow struct {
+		ID     int64 `gorm:"primaryKey"`
+		UserID int64
+		Name   string
+	}
+	botRow.UserID = u.ID
+	botRow.Name = rand.Text()
+	check(db.Table("bots").Create(&botRow).Error)
+
 	key := make([]byte, 32)
 	rand.Read(key)
 	t.Setenv("BROWSER_STATE_KEY", base64.StdEncoding.EncodeToString(key))
 	aead, err := config.BrowserStateCipher()
 	check(err)
-	repo := NewBotRepository(db)
-	profiles := NewProfileStore(repo, aead)
-	m, err := browser.NewManager(ctx, rand.Text(), profiles)
+	profiles := NewProfileStore(db, aead)
+	m, err := agentbrowser.NewManager(ctx, rand.Text(), profiles)
 	check(err)
 	defer m.Close()
-	b := NewBrowsing(m, repo, nil)
+	b := NewBrowsing(m, NewDBStore(db), nil)
 	auth, dial := controlServer(t, b)
 	other, err := auth.Issue(u.ID + 1)
 	check(err)
-	if _, _, err := dial(other, bot.ID).Read(ctx); err == nil || ctx.Err() != nil {
+	if _, _, err := dial(other, botRow.ID).Read(ctx); err == nil || ctx.Err() != nil {
 		t.Fatal("another user's bot accepted")
 	}
 	token, err := auth.Issue(u.ID)
@@ -151,38 +158,33 @@ func TestBrowserControlMySQL(t *testing.T) {
 		}
 	}
 
-	// 未选 Bot（botId=0）直接拒绝。
 	if _, _, err := dial(token, 0).Read(ctx); err == nil || ctx.Err() != nil {
 		t.Fatal("zero botId accepted")
 	}
 
-	conn := dial(token, bot.ID)
-	check(wsjson.Read(ctx, conn, &browser.Frame{}))
-	check(wsjson.Write(ctx, conn, browser.Input{Kind: browser.InputNavigate, Text: site.URL + "/direct-close"}))
-	check(wsjson.Read(ctx, conn, &browser.Frame{}))
+	conn := dial(token, botRow.ID)
+	check(wsjson.Read(ctx, conn, &agentbrowser.Frame{}))
+	check(wsjson.Write(ctx, conn, agentbrowser.Input{Kind: agentbrowser.InputNavigate, Text: site.URL + "/direct-close"}))
+	check(wsjson.Read(ctx, conn, &agentbrowser.Frame{}))
 	conn.CloseNow()
-	waitReleased(bot.ID)
+	waitReleased(botRow.ID)
 
-	conn = dial(token, bot.ID)
-	var frame browser.Frame
+	conn = dial(token, botRow.ID)
+	var frame agentbrowser.Frame
 	check(wsjson.Read(ctx, conn, &frame))
 	if frame.Origin != "" {
 		t.Fatal("expected blank browser")
 	}
-	check(wsjson.Write(ctx, conn, browser.Input{Kind: browser.InputNavigate, Text: site.URL + "/login?private-query#/dashboard"}))
+	check(wsjson.Write(ctx, conn, agentbrowser.Input{Kind: agentbrowser.InputNavigate, Text: site.URL + "/login?private-query#/dashboard"}))
 	check(wsjson.Read(ctx, conn, &frame))
 	if frame.Origin != site.URL || len(frame.Image) == 0 {
 		t.Fatal("missing navigated frame")
 	}
-	// An independent chat turn should only read this live SPA, never reopen it.
-	deadline := time.Now().Add(time.Minute)
-	job := BotJob{BotID: bot.ID, UserID: u.ID, OwnerNode: "test", Epoch: 1, Status: JobStatusRunning, Source: SourceUser, LeaseUntil: &deadline}
-	check(db.Create(&job).Error)
-	worker := Worker{browsing: b}
+
 	readDashboard := func() {
 		t.Helper()
 		reg := tools.NewRegistry()
-		_, release := worker.registerBrowser(ctx, &job, reg)
+		_, release := b.RegisterTools(ctx, u.ID, botRow.ID, 1, 1, reg, nil)
 		defer release()
 		result, err := reg.Run(ctx, "browser_snapshot", nil)
 		text := result.Text
@@ -200,7 +202,7 @@ func TestBrowserControlMySQL(t *testing.T) {
 		}
 	}
 	readDashboard()
-	check(wsjson.Write(ctx, conn, browser.Input{Kind: browser.InputFrame}))
+	check(wsjson.Write(ctx, conn, agentbrowser.Input{Kind: agentbrowser.InputFrame}))
 	check(wsjson.Read(ctx, conn, &frame))
 	if len(frame.Image) == 0 {
 		t.Fatal("manual page closed after agent turn")
@@ -215,7 +217,7 @@ func TestBrowserControlMySQL(t *testing.T) {
 		t.Fatal("snapshot persisted uncommitted state")
 	}
 	finish := func() {
-		check(wsjson.Write(ctx, conn, browser.Input{Kind: browser.InputFinish}))
+		check(wsjson.Write(ctx, conn, agentbrowser.Input{Kind: agentbrowser.InputFinish}))
 		var reply struct {
 			Done  bool
 			Error string
@@ -225,23 +227,22 @@ func TestBrowserControlMySQL(t *testing.T) {
 			t.Fatal("finish failed", reply.Error)
 		}
 	}
-	send := func(input browser.Input) {
+	send := func(input agentbrowser.Input) {
 		t.Helper()
 		input.Origin = site.URL
 		check(wsjson.Write(ctx, conn, input))
-		var frame browser.Frame
+		var frame agentbrowser.Frame
 		check(wsjson.Read(ctx, conn, &frame))
 		if len(frame.Image) == 0 {
 			t.Fatal("missing frame after", input.Kind)
 		}
 	}
-	send(browser.Input{Kind: browser.InputText, Text: "unfinished"})
-	send(browser.Input{Kind: browser.InputScroll, Y: 650})
-	// Ensure the wheel event has reached the renderer before handing over.
-	send(browser.Input{Kind: browser.InputFrame})
+	send(agentbrowser.Input{Kind: agentbrowser.InputText, Text: "unfinished"})
+	send(agentbrowser.Input{Kind: agentbrowser.InputScroll, Y: 650})
+	send(agentbrowser.Input{Kind: agentbrowser.InputFrame})
 	finish()
 	reg := tools.NewRegistry()
-	_, release := worker.registerBrowser(ctx, &job, reg)
+	_, release := b.RegisterTools(ctx, u.ID, botRow.ID, 1, 1, reg, nil)
 	run := func(name, args string) string {
 		t.Helper()
 		result, err := reg.Run(ctx, "browser_"+name, []byte(args))
@@ -267,19 +268,18 @@ func TestBrowserControlMySQL(t *testing.T) {
 	}
 	run("scroll", `{"direction":"up"}`)
 	release()
-	send(browser.Input{Kind: browser.InputTakeover})
+	send(agentbrowser.Input{Kind: agentbrowser.InputTakeover})
 	readDashboard()
 	finish()
-	send(browser.Input{Kind: browser.InputFrame})
+	send(agentbrowser.Input{Kind: agentbrowser.InputFrame})
 	conn.CloseNow()
-	owner := browserOwner{u.ID, bot.ID}
-	waitReleased(bot.ID)
+	owner := browserOwner{u.ID, botRow.ID}
+	waitReleased(botRow.ID)
 
-	// Start from a job-owned context, then keep the sidebar alive past that job.
 	session, err := m.OpenTab(ctx, u.ID)
 	check(err)
 	defer session.Close()
-	_, err = session.Do(ctx, browser.ActionOpen, site.URL+"/#/dashboard", "")
+	_, err = session.Do(ctx, agentbrowser.ActionOpen, site.URL+"/#/dashboard", "")
 	check(err)
 	saved, err = profiles.Load(ctx, u.ID)
 	check(err)
@@ -287,30 +287,28 @@ func TestBrowserControlMySQL(t *testing.T) {
 		t.Fatal("missing saved cookie")
 	}
 	b.mu.Lock()
-	b.pages[owner] = &botPage{tab: session, mode: modeAgent, jobID: job.ID}
+	b.pages[owner] = &botPage{tab: session, mode: modeAgent, jobID: 1}
 	b.mu.Unlock()
-	conn = dial(token, bot.ID)
-	frame = browser.Frame{}
+	conn = dial(token, botRow.ID)
+	frame = agentbrowser.Frame{}
 	check(wsjson.Read(ctx, conn, &frame))
 	if frame.Origin != site.URL || len(frame.Image) == 0 {
 		t.Fatal("did not attach to active page")
 	}
-	check(db.Model(&job).Update("status", JobStatusDone).Error)
 	finish()
-	send(browser.Input{Kind: browser.InputTakeover})
-	send(browser.Input{Kind: browser.InputNavigate, Text: site.URL + "/idle-close"})
+	send(agentbrowser.Input{Kind: agentbrowser.InputTakeover})
+	send(agentbrowser.Input{Kind: agentbrowser.InputNavigate, Text: site.URL + "/idle-close"})
 
-	// 缩短本次等待，取帧不应把截止时间重新推到五分钟后。
 	page := b.lockExisting(owner)
 	page.idle.Reset(time.Second)
 	page.mu.Unlock()
-	send(browser.Input{Kind: browser.InputFrame})
+	send(agentbrowser.Input{Kind: agentbrowser.InputFrame})
 	read, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
 	if _, _, err := conn.Read(read); err == nil || read.Err() != nil {
 		t.Fatal("frame polling prevented idle disconnect")
 	}
-	waitReleased(bot.ID)
+	waitReleased(botRow.ID)
 	saved, err = profiles.Load(ctx, u.ID)
 	check(err)
 	if !strings.Contains(string(saved), "idle-close") {

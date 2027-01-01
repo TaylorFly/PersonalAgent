@@ -160,4 +160,17 @@ export const api = {
     history: (id) => request(`/bot/${id}/history`),
     stop: (id) => request(`/bot/${id}/stop`, { method: 'POST' }),
   },
+  tasks: {
+    list: (botId) => request(botId ? `/tasks?bot_id=${encodeURIComponent(botId)}` : '/tasks'),
+    create: (body) => request('/tasks', { method: 'POST', body }),
+    update: (id, body) => request(`/tasks/${id}`, { method: 'PUT', body }),
+    remove: (id) => request(`/tasks/${id}`, { method: 'DELETE' }),
+  },
+  memories: {
+    list: () => request('/memories'),
+    create: (kind, content) => request('/memories', { method: 'POST', body: { kind, content } }),
+    update: (id, content) => request(`/memories/${id}`, { method: 'PUT', body: { content } }),
+    remove: (id) => request(`/memories/${id}`, { method: 'DELETE' }),
+    updateSoul: (content) => request('/soul', { method: 'PUT', body: { content } }),
+  },
 }

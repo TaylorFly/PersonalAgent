@@ -1,4 +1,5 @@
-package bot
+// Package browser 协调用户级云端浏览器会话、预览截图、侧栏人工接管与网站状态加密存储。
+package browser
 
 import (
 	"context"
@@ -8,17 +9,19 @@ import (
 	"errors"
 	"fmt"
 
-	"swift/internal/agent/browser"
+	agentbrowser "swift/internal/agent/browser"
+
+	"gorm.io/gorm"
 )
 
-// ProfileStore 无状态地按用户读写加密后的浏览器网站状态，供 browser.Manager 复用。
+// ProfileStore 无状态地按用户读写加密后的浏览器网站状态，供 agent/browser.Manager 复用。
 type ProfileStore struct {
-	repo *BotRepository
+	db   *gorm.DB
 	aead cipher.AEAD
 }
 
-func NewProfileStore(repo *BotRepository, aead cipher.AEAD) *ProfileStore {
-	return &ProfileStore{repo: repo, aead: aead}
+func NewProfileStore(db *gorm.DB, aead cipher.AEAD) *ProfileStore {
+	return &ProfileStore{db: db, aead: aead}
 }
 
 func profileAAD(userID int64) []byte {
@@ -27,7 +30,7 @@ func profileAAD(userID int64) []byte {
 
 func (s *ProfileStore) Load(ctx context.Context, userID int64) (json.RawMessage, error) {
 	var sealed []byte
-	err := s.repo.db.WithContext(ctx).
+	err := s.db.WithContext(ctx).
 		Table("browser_profiles").
 		Select("ciphertext").
 		Where("user_id = ?", userID).
@@ -51,7 +54,7 @@ func (s *ProfileStore) Save(ctx context.Context, userID int64, data json.RawMess
 		return errors.New("无效的浏览器状态")
 	}
 	sealed := s.aead.Seal(nil, nil, data, profileAAD(userID))
-	return s.repo.db.WithContext(ctx).Exec(
+	return s.db.WithContext(ctx).Exec(
 		`INSERT INTO browser_profiles (user_id, ciphertext) VALUES (?, ?) ON DUPLICATE KEY UPDATE ciphertext = ?`,
 		userID, sealed, sealed,
 	).Error
@@ -62,7 +65,7 @@ func validBrowserState(data json.RawMessage) bool {
 		Cookies []json.RawMessage `json:"cookies"`
 		Origins []json.RawMessage `json:"origins"`
 	}
-	return len(data) <= browser.MaxStateBytes &&
+	return len(data) <= agentbrowser.MaxStateBytes &&
 		json.Unmarshal(data, &state) == nil &&
 		state.Cookies != nil &&
 		state.Origins != nil

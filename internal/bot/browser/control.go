@@ -1,4 +1,4 @@
-package bot
+package browser
 
 import (
 	"context"
@@ -6,7 +6,7 @@ import (
 	"log/slog"
 	"time"
 
-	"swift/internal/agent/browser"
+	agentbrowser "swift/internal/agent/browser"
 	"swift/internal/util"
 
 	"github.com/coder/websocket"
@@ -16,8 +16,8 @@ import (
 
 const browserIdleTimeout = 5 * time.Minute
 
-// BrowserControl 从首条 WebSocket 消息读取 JWT 和 Bot ID，避免凭证出现在 URL 和访问日志中。
-func (h *BotHandler) BrowserControl(auth *util.Manager) gin.HandlerFunc {
+// Control 从首条 WebSocket 消息读取 JWT 和 Bot ID，避免凭证出现在 URL 和访问日志中。
+func (b *Browsing) Control(auth *util.Manager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		conn, err := websocket.Accept(c.Writer, c.Request, nil)
 		if err != nil {
@@ -38,10 +38,10 @@ func (h *BotHandler) BrowserControl(auth *util.Manager) gin.HandlerFunc {
 			return
 		}
 		userID, err := auth.Verify(hello.Token)
-		if err != nil || hello.BotID <= 0 || !h.browsing.repo.IsOwnedBot(helloCtx, hello.BotID, userID) {
+		if err != nil || hello.BotID <= 0 || b.store == nil || !b.store.IsOwnedBot(helloCtx, hello.BotID, userID) {
 			return
 		}
-		if err := h.browsing.serveSidebar(ctx, conn, browserOwner{user: userID, bot: hello.BotID}); err != nil {
+		if err := b.serveSidebar(ctx, conn, browserOwner{user: userID, bot: hello.BotID}); err != nil {
 			_ = wsjson.Write(ctx, conn, map[string]string{"error": err.Error()})
 		}
 	}
@@ -66,7 +66,7 @@ func (b *Browsing) serveSidebar(ctx context.Context, conn *websocket.Conn, owner
 		if err := wsjson.Write(wsCtx, conn, reply); err != nil {
 			return err
 		}
-		input = browser.Input{}
+		input = agentbrowser.Input{}
 		if err := wsjson.Read(wsCtx, conn, &input); err != nil {
 			return err
 		}
@@ -74,34 +74,34 @@ func (b *Browsing) serveSidebar(ctx context.Context, conn *websocket.Conn, owner
 }
 
 // attachSidebar 接管当前 Bot 的活跃页面；无活跃页面时按需开新页并恢复最近浏览地址。
-func (b *Browsing) attachSidebar(ctx context.Context, owner browserOwner, onIdle func()) (*botPage, browser.Input, error) {
+func (b *Browsing) attachSidebar(ctx context.Context, owner browserOwner, onIdle func()) (*botPage, agentbrowser.Input, error) {
 	if p := b.lockExisting(owner); p != nil {
 		if p.mode != modeAgent {
 			p.mu.Unlock()
-			return nil, browser.Input{}, browser.ErrBusy
+			return nil, agentbrowser.Input{}, agentbrowser.ErrBusy
 		}
 		if p.tab.Active() {
 			p.idle = time.AfterFunc(browserIdleTimeout, onIdle)
 			b.setModeLocked(p, modeManual)
 			p.mu.Unlock()
-			return p, browser.Input{Kind: browser.InputFrame}, nil
+			return p, agentbrowser.Input{Kind: agentbrowser.InputFrame}, nil
 		}
 		_ = b.closePageLocked(owner, p)
 		p.mu.Unlock()
 	}
 
-	first := browser.Input{Kind: browser.InputFrame}
-	rows, err := b.repo.ListHistory(ctx, owner.bot, 50)
+	first := agentbrowser.Input{Kind: agentbrowser.InputFrame}
+	url, err := b.store.LastBrowserURL(ctx, owner.bot)
 	if err != nil {
-		return nil, browser.Input{}, errors.New("读取最近浏览记录失败")
+		return nil, agentbrowser.Input{}, errors.New("读取最近浏览记录失败")
 	}
-	if url := lastBrowserURL(rows); url != "" {
-		first = browser.Input{Kind: browser.InputNavigate, Text: url}
+	if url != "" {
+		first = agentbrowser.Input{Kind: agentbrowser.InputNavigate, Text: url}
 	}
 
 	p, err := b.openAndLock(ctx, owner, modeManual, 0)
 	if err != nil {
-		return nil, browser.Input{}, err
+		return nil, agentbrowser.Input{}, err
 	}
 	p.idle = time.AfterFunc(browserIdleTimeout, onIdle)
 	p.mu.Unlock()
@@ -128,21 +128,21 @@ func (b *Browsing) detachSidebar(owner browserOwner, p *botPage, cancelWS func()
 	_ = b.closePageLocked(owner, p)
 }
 
-func (b *Browsing) handleSidebarInput(ctx context.Context, p *botPage, input browser.Input) (any, error) {
+func (b *Browsing) handleSidebarInput(ctx context.Context, p *botPage, input agentbrowser.Input) (any, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	// 前端会自动轮询取帧，只有真实交互才延长空闲超时。
-	if input.Kind != browser.InputFrame {
+	if input.Kind != agentbrowser.InputFrame {
 		p.idle.Reset(browserIdleTimeout)
 	}
 
 	switch input.Kind {
-	case browser.InputTakeover:
+	case agentbrowser.InputTakeover:
 		b.setModeLocked(p, modeManual)
-		return p.tab.Manual(ctx, browser.Input{Kind: browser.InputFrame})
+		return p.tab.Manual(ctx, agentbrowser.Input{Kind: agentbrowser.InputFrame})
 
-	case browser.InputFinish:
+	case agentbrowser.InputFinish:
 		if p.mode != modeManual {
 			return nil, errors.New("请先重新接管浏览器")
 		}
@@ -158,7 +158,7 @@ func (b *Browsing) handleSidebarInput(ctx context.Context, p *botPage, input bro
 		b.setModeLocked(p, modeShared)
 		return map[string]bool{"done": true}, nil
 
-	case browser.InputFrame:
+	case agentbrowser.InputFrame:
 		return p.tab.Manual(ctx, input)
 
 	default:

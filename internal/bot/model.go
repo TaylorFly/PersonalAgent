@@ -31,20 +31,6 @@ type ChatHistory struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
-// BotTask 是一条定时任务：到点往 bot 的队列里塞一个 job。
-// next_run_at 落库而不是只在内存里排，进程重启后照样知道谁该跑。
-type BotTask struct {
-	ID        int64     `gorm:"primaryKey" json:"id"`
-	BotID     int64     `json:"bot_id"`
-	UserID    int64     `json:"user_id"`
-	Cron      string    `gorm:"size:64" json:"cron"` // Cron是一个表达式
-	Prompt    string    `gorm:"type:text" json:"prompt"`
-	Enabled   bool      `json:"enabled"`     // 这个任务还有没有下一次
-	NextRunAt time.Time `json:"next_run_at"` // 计算出来的下次运行的时间
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
 type CreateBotRequest struct {
 	BotName string `json:"bot_name"`
 }
@@ -83,20 +69,8 @@ const (
 
 func (ChatHistory) TableName() string { return "chat_history" }
 func (BotContext) TableName() string  { return "bot_context" }
-func (BotTask) TableName() string     { return "bot_tasks" }
 func (BotJob) TableName() string      { return "bot_jobs" }
 func (Bot) TableName() string         { return "bots" }
-func (UserMemory) TableName() string  { return "user_memories" }
-
-// UserMemory 持久化用户级长期记忆，按 kind 区分 soul（人格设定）、user（用户画像）、memory（助手笔记），跨会话共享。
-type UserMemory struct {
-	ID        int64     `gorm:"primaryKey" json:"id"`
-	UserID    int64     `json:"user_id"`
-	Kind      string    `gorm:"size:16" json:"kind"` // soul, user, memory
-	Content   string    `gorm:"type:mediumtext" json:"content"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
 
 // BotContext 是每个 bot 的上下文状态：一份摘要 + 水位线。
 // 它只影响"发给模型什么"，不影响 chat_history 里的完整记录。

@@ -1,4 +1,4 @@
-package bot
+package browser
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"swift/internal/agent/browser"
+	agentbrowser "swift/internal/agent/browser"
 	"swift/internal/agent/core"
 	"swift/internal/agent/tools"
 	"swift/internal/middleware"
@@ -19,7 +19,49 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/openai/openai-go/v3"
 	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
 )
+
+type Store interface {
+	IsOwnedBot(ctx context.Context, botID, userID int64) bool
+	LastBrowserURL(ctx context.Context, botID int64) (string, error)
+}
+
+type HistoryRow struct {
+	Role    string
+	Content string
+	Payload json.RawMessage
+}
+
+type DBStore struct {
+	db *gorm.DB
+}
+
+func NewDBStore(db *gorm.DB) *DBStore {
+	return &DBStore{db: db}
+}
+
+func (s *DBStore) IsOwnedBot(ctx context.Context, botID, userID int64) bool {
+	var row struct{ UserID int64 }
+	err := s.db.WithContext(ctx).Table("bots").Select("user_id").Where("id = ?", botID).Take(&row).Error
+	return err == nil && row.UserID == userID
+}
+
+func (s *DBStore) LastBrowserURL(ctx context.Context, botID int64) (string, error) {
+	var rows []HistoryRow
+	err := s.db.WithContext(ctx).
+		Table("chat_history").
+		Select("role, content, payload").
+		Where("bot_id = ?", botID).
+		Order("id desc").
+		Limit(50).
+		Find(&rows).Error
+	if err != nil {
+		return "", err
+	}
+	slices.Reverse(rows)
+	return ExtractLastURL(rows), nil
+}
 
 type browserOwner struct{ user, bot int64 }
 
@@ -35,7 +77,7 @@ const (
 // 锁序约定：允许持有 p.mu 时短暂获取 b.mu，禁止反向加锁。
 type botPage struct {
 	mu     sync.Mutex
-	tab    *browser.Tab
+	tab    *agentbrowser.Tab
 	mode   pageMode
 	jobID  int64       // modeAgent 时记录创建该页的任务 ID
 	idle   *time.Timer // 仅侧栏连接期间有效，Agent 与用户操作共用
@@ -47,16 +89,16 @@ type botPage struct {
 type Browsing struct {
 	mu      sync.Mutex // 只保护 pages 映射和 mode 字段读取，绝不跨网络 I/O 持有
 	pages   map[browserOwner]*botPage
-	manager *browser.Manager
-	repo    *BotRepository
+	manager *agentbrowser.Manager
+	store   Store
 	redis   *redis.Client // 缓存浏览器预览截图
 }
 
-func NewBrowsing(manager *browser.Manager, repo *BotRepository, rdb *redis.Client) *Browsing {
+func NewBrowsing(manager *agentbrowser.Manager, store Store, rdb *redis.Client) *Browsing {
 	return &Browsing{
 		pages:   make(map[browserOwner]*botPage),
 		manager: manager,
-		repo:    repo,
+		store:   store,
 		redis:   rdb,
 	}
 }
@@ -67,15 +109,15 @@ func frameKey(botID, jobID, epoch int64) string {
 }
 
 // Preview 由路由中间件校验 Bot 归属，按任务和执行轮次读取缓存截图。
-func (h *BotHandler) Preview(c *gin.Context) {
+func (b *Browsing) Preview(c *gin.Context) {
 	id, idErr := strconv.ParseInt(c.Param("job"), 10, 64)
 	epoch, epochErr := strconv.ParseInt(c.Param("epoch"), 10, 64)
-	if idErr != nil || epochErr != nil || id <= 0 || epoch <= 0 {
+	if idErr != nil || epochErr != nil || id <= 0 || epoch <= 0 || b.redis == nil {
 		c.Status(404)
 		return
 	}
 	key := frameKey(middleware.BotID(c), id, epoch)
-	data, err := h.browsing.redis.Get(c.Request.Context(), key).Bytes()
+	data, err := b.redis.Get(c.Request.Context(), key).Bytes()
 	if err != nil {
 		c.Status(404)
 		return
@@ -85,16 +127,28 @@ func (h *BotHandler) Preview(c *gin.Context) {
 	c.Data(200, "image/jpeg", data)
 }
 
-func isBrowserRow(row ChatHistory) bool {
+// IsPayload 判断一条 chat_history.payload 是否标记为浏览器事件。
+func IsPayload(payload json.RawMessage) bool {
 	var meta struct {
 		Browser bool `json:"browser"`
 	}
-	return len(row.Payload) > 0 && json.Unmarshal(row.Payload, &meta) == nil && meta.Browser
+	return len(payload) > 0 && json.Unmarshal(payload, &meta) == nil && meta.Browser
 }
 
-// browserEvent 只处理 Worker 已识别的浏览器工具调用和结果，清空参数并精简网页快照。
-// 当前轮次的模型仍能读取完整快照。
-func browserEvent(ce core.ChatEvent) core.ChatEvent {
+// IsToolEvent 判断事件是否为浏览器工具调用或结果。
+func IsToolEvent(ce core.ChatEvent) bool {
+	switch ce.Type {
+	case core.EventToolCall:
+		return strings.HasPrefix(ce.ToolCall.Function.Name, "browser_")
+	case core.EventToolResult:
+		return strings.HasPrefix(ce.ToolName, "browser_")
+	default:
+		return false
+	}
+}
+
+// RedactEvent 清空浏览器工具参数并精简网页快照，避免敏感参数或大文本进入持久历史。
+func RedactEvent(ce core.ChatEvent) core.ChatEvent {
 	switch ce.Type {
 	case core.EventToolCall:
 		ce.ToolCall.Function.Arguments = "{}"
@@ -104,15 +158,24 @@ func browserEvent(ce core.ChatEvent) core.ChatEvent {
 			url, _, _ := strings.Cut(rest, "\n")
 			text = "网页来源 " + url
 		}
-		ce = core.NewToolResult(ce.ToolName, openai.ToolMessage(truncate(text, 256), id), ce.BotID)
+		ce = core.NewToolResult(ce.ToolName, openai.ToolMessage(truncateRunes(text, 256), id), ce.BotID)
 	}
 	ce.Browser = true
 	return ce
 }
 
-func lastBrowserURL(rows []ChatHistory) string {
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// ExtractLastURL 从按时间正序排列的近期历史中提取最近一次成功浏览的网址。
+func ExtractLastURL(rows []HistoryRow) string {
 	for _, row := range slices.Backward(rows) {
-		if row.Role != RoleTool || !isBrowserRow(row) {
+		if row.Role != "tool" || !IsPayload(row.Payload) {
 			continue
 		}
 		if strings.HasPrefix(row.Content, "ERROR: 网站返回 HTTP_") {
@@ -170,7 +233,7 @@ func (b *Browsing) openAndLock(ctx context.Context, owner browserOwner, mode pag
 		b.mu.Unlock()
 		p.mu.Unlock()
 		_ = tab.Close()
-		return nil, browser.ErrBusy
+		return nil, agentbrowser.ErrBusy
 	}
 	if b.pages == nil {
 		b.pages = make(map[browserOwner]*botPage)
@@ -221,8 +284,7 @@ func (b *Browsing) sidebarHint(owner browserOwner) string {
 	}
 }
 
-// agentAction 执行一次 Agent 浏览器工具调用，并在 Agent 独占模式下返回可选预览截图。
-func (b *Browsing) agentAction(ctx context.Context, owner browserOwner, jobID int64, op browser.Action, value, ref string) (tools.Result, []byte, error) {
+func (b *Browsing) agentAction(ctx context.Context, owner browserOwner, jobID int64, op agentbrowser.Action, value, ref string) (tools.Result, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return tools.Result{}, nil, err
 	}
@@ -230,10 +292,10 @@ func (b *Browsing) agentAction(ctx context.Context, owner browserOwner, jobID in
 	p := b.lockExisting(owner)
 	created := false
 	if p == nil {
-		if op == browser.ActionClose {
+		if op == agentbrowser.ActionClose {
 			return tools.Result{Text: "页面已释放"}, nil, nil
 		}
-		if op != browser.ActionOpen {
+		if op != agentbrowser.ActionOpen {
 			return tools.Result{}, nil, errors.New("请先调用 browser_open")
 		}
 		var err error
@@ -245,7 +307,6 @@ func (b *Browsing) agentAction(ctx context.Context, owner browserOwner, jobID in
 	}
 	defer p.mu.Unlock()
 
-	// 等待页面锁期间，任务可能已被取消。
 	if err := ctx.Err(); err != nil {
 		if created {
 			_ = b.closePageLocked(owner, p)
@@ -255,7 +316,7 @@ func (b *Browsing) agentAction(ctx context.Context, owner browserOwner, jobID in
 
 	switch p.mode {
 	case modeManual:
-		if op != browser.ActionSnapshot {
+		if op != agentbrowser.ActionSnapshot {
 			return tools.Result{}, nil, errors.New("用户正在接管，只能用 browser_snapshot 查看页面。操作前请用户点击“完成并交还”")
 		}
 		p.idle.Reset(browserIdleTimeout)
@@ -264,7 +325,7 @@ func (b *Browsing) agentAction(ctx context.Context, owner browserOwner, jobID in
 
 	case modeShared:
 		p.idle.Reset(browserIdleTimeout)
-		if op == browser.ActionClose {
+		if op == agentbrowser.ActionClose {
 			if err := p.tab.Close(); err != nil {
 				return tools.Result{}, nil, err
 			}
@@ -273,9 +334,9 @@ func (b *Browsing) agentAction(ctx context.Context, owner browserOwner, jobID in
 
 	case modeAgent:
 		if p.jobID != jobID {
-			return tools.Result{}, nil, browser.ErrBusy
+			return tools.Result{}, nil, agentbrowser.ErrBusy
 		}
-		if op == browser.ActionClose {
+		if op == agentbrowser.ActionClose {
 			if err := b.closePageLocked(owner, p); err != nil {
 				return tools.Result{}, nil, err
 			}
@@ -298,7 +359,6 @@ func (b *Browsing) agentAction(ctx context.Context, owner browserOwner, jobID in
 	return res, preview, err
 }
 
-// releaseJob 仅关闭仍由该任务独占的页面；已被侧栏接管的页面交由侧栏管理。
 func (b *Browsing) releaseJob(owner browserOwner, jobID int64) {
 	p := b.lockExisting(owner)
 	if p == nil {
@@ -319,33 +379,35 @@ func (b *Browsing) savePreview(ctx context.Context, key string, image []byte) bo
 	return b.redis.Set(short, key, image, time.Minute).Err() == nil
 }
 
-// registerBrowser 等到首次 browser_open 才创建标签页，普通对话无需启动容器。
-func (w *Worker) registerBrowser(ctx context.Context, job *BotJob, reg *tools.Registry) (string, func()) {
-	owner := browserOwner{job.UserID, job.BotID}
-	key := frameKey(job.BotID, job.ID, job.Epoch)
+// RegisterTools 注册延迟申请的浏览器工具；首次 browser_open 才创建标签页，普通对话无需启动容器。
+func (b *Browsing) RegisterTools(ctx context.Context, userID, botID, jobID, epoch int64, reg *tools.Registry, emit func(core.ChatEventVO)) (string, func()) {
+	owner := browserOwner{user: userID, bot: botID}
+	key := frameKey(botID, jobID, epoch)
 	seq := 0
 
-	tools.RegisterBrowser(reg, func(call context.Context, op browser.Action, value, ref string) (tools.Result, error) {
-		res, preview, err := w.browsing.agentAction(call, owner, job.ID, op, value, ref)
-		if err == nil && len(preview) > 0 && w.browsing.savePreview(ctx, key, preview) {
+	tools.RegisterBrowser(reg, func(call context.Context, op agentbrowser.Action, value, ref string) (tools.Result, error) {
+		res, preview, err := b.agentAction(call, owner, jobID, op, value, ref)
+		if err == nil && len(preview) > 0 && b.savePreview(ctx, key, preview) {
 			seq++
-			w.emitBus(core.ChatEventVO{
-				Type:    core.EventBrowserPreview,
-				BotID:   job.BotID,
-				Payload: fmt.Sprintf("%d/%d/%d", job.ID, job.Epoch, seq),
-				At:      time.Now(),
-			})
+			if emit != nil {
+				emit(core.ChatEventVO{
+					Type:    core.EventBrowserPreview,
+					BotID:   botID,
+					Payload: fmt.Sprintf("%d/%d/%d", jobID, epoch, seq),
+					At:      time.Now(),
+				})
+			}
 		}
 		return res, err
 	})
 
 	release := func() {
-		w.browsing.releaseJob(owner, job.ID)
-		if seq > 0 && w.browsing.redis != nil {
+		b.releaseJob(owner, jobID)
+		if seq > 0 && b.redis != nil {
 			cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			w.browsing.redis.Del(cleanup, key)
+			b.redis.Del(cleanup, key)
 		}
 	}
-	return w.browsing.sidebarHint(owner), release
+	return b.sidebarHint(owner), release
 }

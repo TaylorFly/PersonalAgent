@@ -1,4 +1,4 @@
-package bot
+package browser
 
 import (
 	"bytes"
@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"swift/internal/agent/browser"
+	agentbrowser "swift/internal/agent/browser"
 	"swift/internal/config"
 	"swift/internal/user"
 
@@ -18,7 +18,7 @@ import (
 )
 
 func TestBrowserStateValidation(t *testing.T) {
-	for _, raw := range []string{"null", "{}", `{"cookies":[],"origins":null}`, `{"cookies":[],"origins":[]}` + strings.Repeat(" ", browser.MaxStateBytes)} {
+	for _, raw := range []string{"null", "{}", `{"cookies":[],"origins":null}`, `{"cookies":[],"origins":[]}` + strings.Repeat(" ", agentbrowser.MaxStateBytes)} {
 		if validBrowserState([]byte(raw)) {
 			t.Fatal("accepted invalid browser state")
 		}
@@ -45,7 +45,6 @@ func TestBrowserProfileMySQL(t *testing.T) {
 	pool, err := db.DB()
 	check(err)
 	defer pool.Close()
-	repo := NewBotRepository(db)
 	ctx := t.Context()
 	key := make([]byte, 32)
 	rand.Read(key)
@@ -58,7 +57,7 @@ func TestBrowserProfileMySQL(t *testing.T) {
 	defer db.Delete(&u)
 	check(db.Create(&other).Error)
 	defer db.Delete(&other)
-	store := NewProfileStore(repo, aead)
+	store := NewProfileStore(db, aead)
 	state := json.RawMessage(`{"cookies":[{"name":"test","value":"secret"}],"origins":[]}`)
 	empty := json.RawMessage(`{"cookies":[],"origins":[]}`)
 	first, err := store.Load(ctx, u.ID)

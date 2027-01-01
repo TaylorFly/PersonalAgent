@@ -53,7 +53,7 @@ Agent 通过最新快照中的编号操作网页控件。模型和网关需要�
 
 点击聊天右上角的“接管浏览器”打开右侧栏。桌面端可同时聊天和操作网页，窄屏使用右侧抽屉。遇到登录、验证或需要用户亲自操作的步骤时，Agent 提示用户点击按钮。聊天消息不会直接触发接管。
 
-1. 点击后，[前端](../frontend/src/components/BrowserPanel.jsx) 连接同源 `/api/browser/control`，首条消息携带 JWT 和当前 Bot ID。[后端](../internal/bot/browser_control.go) 验证账号和 Bot 归属。尚未创建对话也可以使用。
+1. 点击后，[前端](../frontend/src/components/BrowserPanel.jsx) 连接同源 `/api/browser/control`，首条消息携带 JWT 和当前 Bot ID。[后端](../internal/bot/browser/control.go) 验证账号和 Bot 归属。尚未创建对话也可以使用。
 2. 有活动页面时直接接管。没有活动页面时按需启动沙箱，从当前 Bot 最近 50 条消息中的浏览器来源重开网址。来源不含查询参数和片段，不能恢复未提交的表单。可以直接输入 HTTP 或 HTTPS 网址。
 3. 保持侧栏打开，在同一对话里让 Agent 查看当前页。接管期间，Agent 的浏览器工具只允许用 `browser_snapshot` 读取当前视口的网页文字和页面标题。它不会跳转、刷新或关闭页面。输入框、可编辑区域、手动截图和网站存储不会随快照发给模型。网页正文中的个人信息仍可能被读取。
 4. 点击“完成并交还”保存网站状态并把操作权交给 Agent。侧栏保留同一标签页并持续显示画面，当前网址、滚动位置和未提交的表单都保留。发消息说明下一步，Agent 先用 `browser_snapshot` 获取最新控件编号，再继续操作。点击“重新接管”即可切回手动。尚未创建对话时只能保存并关闭。
@@ -66,7 +66,7 @@ Agent 通过最新快照中的编号操作网页控件。模型和网关需要�
 
 同一用户的所有 Bot 共享一份 [Playwright 网站状态](https://playwright.dev/docs/auth)。一个 Bot 登出网站后，其他 Bot 下次访问也会处于登出状态。同一对话的共享侧栏可以跨任务保留活动页面。会话关闭后，滚动位置、未提交表单、元素引用、sessionStorage、缓存和截图不会恢复。没有从用户电脑同步登录信息的入口。网站仍可让凭证过期或要求再次验证。
 
-1. 首次打开网页或侧栏取帧时，Manager 按用户 ID 创建或复用会话。新会话读取一次 [Profile](../internal/bot/browser_profile.go)，用 Cookie、localStorage 和 IndexedDB 创建 BrowserContext。同一用户后续的 Bot 复用该上下文，无需再次读取数据库或申请容器。
+1. 首次打开网页或侧栏取帧时，Manager 按用户 ID 创建或复用会话。新会话读取一次 [Profile](../internal/bot/browser/profile.go)，用 Cookie、localStorage 和 IndexedDB 创建 BrowserContext。同一用户后续的 Bot 复用该上下文，无需再次读取数据库或申请容器。
 2. [浏览器服务](../browser-service/server.mjs) 按后端分配的随机标签页 ID 管理 Page。不同标签页可并行导航，同一页内的操作串行执行。用户接管只改变当前页的操作权。
 3. Agent 页面操作成功、用户完成交还或侧栏断开时，[用户会话](../internal/agent/browser/session.go) 串行导出整个上下文并写入 MySQL。只有数据变化时才加密写入，每个用户只保留最新一份，明文上限 2 MiB。导出超限或超时会保留上次成功保存的状态。断开时若保存失败，服务端会记录警告。最后一个标签页关闭时释放上下文。
 4. 状态原文不作为工具结果发送给模型，也不存入聊天记录、Redis、文件沙箱或长期记忆。登录后网页可见的内容仍可能进入模型、预览和最终回答。只读访问也可能改变网站状态。
@@ -74,7 +74,7 @@ Agent 通过最新快照中的编号操作网页控件。模型和网关需要�
 
 **密钥管理**。服务使用 AES-256-GCM 加密，认证数据包含用户 ID。单机未设置密钥时，首次启动会创建仅属主可读写的 `data/browser-state.key`，请单独安全备份并持久化，不能挂载给沙箱。不要重新生成或直接替换已有密钥，丢失密钥后无法恢复历史状态。
 
-**测试**。运行 `make browser-test` 验证表单操作、接管登录、多标签页共享、容器回收、冷启动、跨站和跨账号隔离以及网站注销。将 `BROWSER_TEST_MYSQL_DSN` 指向已执行全部迁移的独立测试库，再运行 `BROWSER_INTEGRATION=1 go test -race -count=1 ./internal/bot -run 'TestBrowser(Control|Profile)MySQL'`，验证跨 Bot 共享、并行浏览、任务接管和网站退出登录后的状态。
+**测试**。运行 `make browser-test` 验证表单操作、接管登录、多标签页共享、容器回收、冷启动、跨站和跨账号隔离以及网站注销。将 `BROWSER_TEST_MYSQL_DSN` 指向已执行全部迁移的独立测试库，再运行 `BROWSER_INTEGRATION=1 go test -race -count=1 ./internal/bot/browser -run 'TestBrowser(Control|Profile)MySQL'`，验证跨 Bot 共享、并行浏览、任务接管和网站退出登录后的状态。
 
 ## 组件与调用路径
 

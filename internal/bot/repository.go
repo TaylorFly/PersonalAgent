@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"time"
 
-	"swift/internal/agent"
 	"swift/internal/agent/queue"
 
 	"gorm.io/gorm"
@@ -201,42 +200,6 @@ func (repo *BotRepository) ListHistory(ctx context.Context, botID int64, limit i
 	return rows, q.Order("id asc").Find(&rows).Error
 }
 
-func (repo *BotRepository) CreateTask(ctx context.Context, task *BotTask) error {
-	return repo.db.WithContext(ctx).Create(task).Error
-}
-
-// due：到期的
-// DueTasks 取出到点该跑的定时任务。调度器拿到后先推进 next_run_at 再入队。
-func (repo *BotRepository) DueTasks(ctx context.Context, now time.Time, limit int) ([]BotTask, error) {
-	var tasks []BotTask
-	err := repo.db.WithContext(ctx).
-		Where("enabled = 1 and next_run_at <= ?", now).
-		Order("next_run_at").
-		Limit(limit).
-		Find(&tasks).Error
-	return tasks, err
-}
-
-// AdvanceTaskAndCreateJob 在同一事务中推进定时任务并入队。CAS 未命中时返回 nil, nil。
-func (repo *BotRepository) AdvanceTaskAndCreateJob(ctx context.Context, task BotTask, next time.Time, enabled bool, maxPending int) (*BotJob, error) {
-	var job *BotJob
-	err := repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		res := tx.Model(&BotTask{}).
-			Where("id = ? and next_run_at = ?", task.ID, task.NextRunAt).
-			Updates(map[string]any{"next_run_at": next, "enabled": enabled})
-		if res.Error != nil || res.RowsAffected == 0 {
-			return res.Error
-		}
-
-		job = &BotJob{BotID: task.BotID, UserID: task.UserID, Source: SourceCron, Content: task.Prompt}
-		return createJob(tx, job, maxPending)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return job, nil
-}
-
 // CreateUserMessageAndJob 在同一事务内写入用户聊天记录与待执行任务。
 // 若该 bot 的待执行任务数已达到 maxPending 上限，返回 queue.ErrBusy。
 func (repo *BotRepository) CreateUserMessageAndJob(ctx context.Context, history *ChatHistory, job *BotJob, maxPending int) error {
@@ -404,80 +367,4 @@ func (repo *BotRepository) ListActionableBotIDs(ctx context.Context, now, staleP
 		Limit(limit).
 		Pluck("bot_id", &botIDs).Error
 	return botIDs, err
-}
-
-// UpsertUserSoul 在 user_memories 中写入或更新用户的唯一 soul 记录。
-func (repo *BotRepository) UpsertUserSoul(ctx context.Context, userID int64, content string) error {
-	var existing UserMemory
-	err := repo.db.WithContext(ctx).
-		Where("user_id = ? AND kind = ?", userID, agent.MemoryKindSoul).
-		Take(&existing).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return repo.db.WithContext(ctx).Create(&UserMemory{
-			UserID:  userID,
-			Kind:    agent.MemoryKindSoul,
-			Content: content,
-		}).Error
-	}
-	if err != nil {
-		return err
-	}
-	if existing.Content == content {
-		return nil
-	}
-	return repo.db.WithContext(ctx).
-		Model(&UserMemory{}).
-		Where("id = ?", existing.ID).
-		Update("content", content).Error
-}
-
-// ListUserMemories 按 id 正序返回用户的所有长期记忆记录（含 soul、user、memory 三类）。
-func (repo *BotRepository) ListUserMemories(ctx context.Context, userID int64) ([]UserMemory, error) {
-	var rows []UserMemory
-	err := repo.db.WithContext(ctx).
-		Where("user_id = ?", userID).
-		Order("id asc").
-		Find(&rows).Error
-	return rows, err
-}
-
-// CreateUserMemory 新增一条用户级长期记忆。
-func (repo *BotRepository) CreateUserMemory(ctx context.Context, mem *UserMemory) error {
-	return repo.db.WithContext(ctx).Create(mem).Error
-}
-
-// UpdateUserMemory 更新归属于 userID 的指定条目（仅限 user / memory）；不存在或不属于该用户返回 (false, nil)。
-func (repo *BotRepository) UpdateUserMemory(ctx context.Context, userID, id int64, content string) (bool, error) {
-	var existing UserMemory
-	err := repo.db.WithContext(ctx).
-		Where("id = ? AND user_id = ? AND kind IN ?", id, userID, []string{agent.MemoryKindUser, agent.MemoryKindMemory}).
-		Take(&existing).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if existing.Content == content {
-		return true, nil
-	}
-	res := repo.db.WithContext(ctx).
-		Model(&UserMemory{}).
-		Where("id = ? AND user_id = ? AND kind IN ?", id, userID, []string{agent.MemoryKindUser, agent.MemoryKindMemory}).
-		Update("content", content)
-	if res.Error != nil {
-		return false, res.Error
-	}
-	return res.RowsAffected > 0, nil
-}
-
-// DeleteUserMemory 删除归属于 userID 的指定条目（仅限 user / memory）；不存在或不属于该用户返回 (false, nil)。
-func (repo *BotRepository) DeleteUserMemory(ctx context.Context, userID, id int64) (bool, error) {
-	res := repo.db.WithContext(ctx).
-		Where("id = ? AND user_id = ? AND kind IN ?", id, userID, []string{agent.MemoryKindUser, agent.MemoryKindMemory}).
-		Delete(&UserMemory{})
-	if res.Error != nil {
-		return false, res.Error
-	}
-	return res.RowsAffected > 0, nil
 }

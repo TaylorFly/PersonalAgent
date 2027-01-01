@@ -85,7 +85,7 @@ func TestStreamStopsWhenServerContextCanceled(t *testing.T) {
 	serverCtx, stop := context.WithCancel(context.Background())
 	defer stop()
 
-	h := NewBotHandler(nil, core.NewEventBus(nil), nil)
+	h := NewBotHandler(nil, core.NewEventBus(nil))
 	ts := httptest.NewUnstartedServer(newTestBotRouter(h))
 	ts.Config.BaseContext = func(net.Listener) context.Context { return serverCtx }
 	ts.Start()
@@ -137,7 +137,7 @@ func TestStreamBackfillsSendBeforeStreamAndDeduplicatesOverlap(t *testing.T) {
 	}
 
 	sv := NewBotService(store, &fakeWorkerQueue{}, nil)
-	h := NewBotHandler(sv, bus, &Browsing{})
+	h := NewBotHandler(sv, bus)
 	ts := httptest.NewServer(newTestBotRouter(h))
 	defer ts.Close()
 
@@ -202,7 +202,7 @@ func TestStreamSupportsLastEventIDHeader(t *testing.T) {
 	}
 
 	sv := NewBotService(store, &fakeWorkerQueue{}, nil)
-	h := NewBotHandler(sv, bus, &Browsing{})
+	h := NewBotHandler(sv, bus)
 	ts := httptest.NewServer(newTestBotRouter(h))
 	defer ts.Close()
 
@@ -239,7 +239,7 @@ func TestStreamWithoutCursorSkipsBackfillAndRejectsInvalidCursor(t *testing.T) {
 		},
 	}
 	sv := NewBotService(store, &fakeWorkerQueue{}, nil)
-	h := NewBotHandler(sv, bus, &Browsing{})
+	h := NewBotHandler(sv, bus)
 	ts := httptest.NewServer(newTestBotRouter(h))
 	defer ts.Close()
 
@@ -279,7 +279,7 @@ func TestStreamWithoutCursorSkipsBackfillAndRejectsInvalidCursor(t *testing.T) {
 func TestSendReturnsPersistedHistoryID(t *testing.T) {
 	store := &fakeServiceStore{}
 	sv := NewBotService(store, &fakeWorkerQueue{}, nil)
-	h := NewBotHandler(sv, core.NewEventBus(nil), &Browsing{})
+	h := NewBotHandler(sv, core.NewEventBus(nil))
 	r := newTestBotRouter(h)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/bot/5/send", strings.NewReader(`{"user_prompt":"hello"}`))
@@ -299,5 +299,29 @@ func TestSendReturnsPersistedHistoryID(t *testing.T) {
 	}
 	if !body.OK || body.ID != 1 {
 		t.Fatalf("unexpected send response: %+v", body)
+	}
+}
+
+type sendCaptureStore struct {
+	fakeServiceStore
+	last BotJob
+}
+
+func (s *sendCaptureStore) CreateUserMessageAndJob(ctx context.Context, h *ChatHistory, j *BotJob, n int) error {
+	s.last = *j
+	return s.fakeServiceStore.CreateUserMessageAndJob(ctx, h, j, n)
+}
+
+func TestSendDoesNotSelectBrowser(t *testing.T) {
+	store := &sendCaptureStore{}
+	h := NewBotHandler(NewBotService(store, &fakeWorkerQueue{}, nil), nil)
+	router := newTestBotRouter(h)
+	for _, body := range []string{`{"user_prompt":"look up docs"}`, `{"user_prompt":"look up docs","mode":"browser"}`} {
+		req := httptest.NewRequest("POST", "/api/bot/1/send", strings.NewReader(body))
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		if out.Code != 202 || store.last.UserID != 1 || store.last.Source != SourceUser {
+			t.Fatalf("unexpected response %d, job %+v", out.Code, store.last)
+		}
 	}
 }

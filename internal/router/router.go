@@ -2,6 +2,9 @@ package router
 
 import (
 	"swift/internal/bot"
+	botbrowser "swift/internal/bot/browser"
+	"swift/internal/bot/memory"
+	"swift/internal/bot/reminder"
 	"swift/internal/middleware"
 	"swift/internal/user"
 	"swift/internal/util"
@@ -10,10 +13,13 @@ import (
 )
 
 type Deps struct {
-	User    *user.UserHandler
-	Bot     *bot.BotHandler
-	Repo    *bot.BotRepository
-	Manager *util.Manager
+	User     *user.UserHandler
+	Bot      *bot.BotHandler
+	Browser  *botbrowser.Browsing
+	Reminder *reminder.Handler
+	Memory   *memory.Handler
+	Repo     *bot.BotRepository
+	Manager  *util.Manager
 }
 
 func NewRouter(deps *Deps) *gin.Engine {
@@ -21,7 +27,7 @@ func NewRouter(deps *Deps) *gin.Engine {
 	r.GET("/api/healthz", func(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "ok"})
 	})
-	r.GET("/api/browser/control", deps.Bot.BrowserControl(deps.Manager))
+	r.GET("/api/browser/control", deps.Browser.Control(deps.Manager))
 
 	user := r.Group("/api/user")
 
@@ -48,12 +54,32 @@ func NewRouter(deps *Deps) *gin.Engine {
 		{
 			owned.DELETE("/remove", deps.Bot.RemoveBot)
 			owned.GET("/history", deps.Bot.History)
-			owned.GET("/preview/:job/:epoch", deps.Bot.Preview)
+			owned.GET("/preview/:job/:epoch", deps.Browser.Preview)
 			owned.GET("/stream", deps.Bot.Stream) // 只订阅，不触发 agent
 			owned.POST("/send", deps.Bot.Send)
 			owned.POST("/stop", deps.Bot.Stop) // 如果当前对话还在继续，stop结束之
 		}
 	}
+
+	tasks := r.Group("/api/tasks")
+	tasks.Use(middleware.JWTAuth(deps.Manager))
+	{
+		tasks.GET("", deps.Reminder.List)
+		tasks.POST("", deps.Reminder.Create)
+		tasks.PUT("/:task_id", deps.Reminder.Update)
+		tasks.DELETE("/:task_id", deps.Reminder.Delete)
+	}
+
+	memories := r.Group("/api/memories")
+	memories.Use(middleware.JWTAuth(deps.Manager))
+	{
+		memories.GET("", deps.Memory.List)
+		memories.POST("", deps.Memory.Create)
+		memories.PUT("/:memory_id", deps.Memory.Update)
+		memories.DELETE("/:memory_id", deps.Memory.Delete)
+	}
+
+	r.PUT("/api/soul", middleware.JWTAuth(deps.Manager), deps.Memory.UpdateSoul)
 
 	return r
 }

@@ -15,6 +15,8 @@ const paths = {
   browser: 'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2M3 9h18M7 6.5h.1m3 0h.1',
   terminal: 'M4 17l6-5-6-5m8 11h8',
   clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0-13v4l3 2',
+  memory: 'M5 4h14q1 0 1 1v14q0 1-1 1H5q-1 0-1-1V5q0-1 1-1Zm3 5h8m-8 4h8m-8 4h5',
+  edit: 'M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z',
   search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm10 2-4.3-4.3',
   logout: 'M10 4H4v16h6M9 12h12m-5-5 5 5-5 5',
   reload: 'M20 11a8 8 0 1 0-2 6M20 5v6h-6',

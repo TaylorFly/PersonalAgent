@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	"swift/internal/agent"
+	botbrowser "swift/internal/bot/browser"
 )
 
 type contextStore interface {
@@ -38,7 +39,7 @@ func (s historyStore) Load(ctx context.Context) (string, []agent.Item, error) {
 
 	items := make([]agent.Item, 0, len(rows))
 	for _, row := range rows {
-		if isBrowserRow(row) {
+		if botbrowser.IsPayload(row.Payload) {
 			if row.Role == RoleTool || row.Content == "" {
 				continue
 			}

@@ -10,6 +10,9 @@ import (
 
 	"swift/internal/agent/core"
 	"swift/internal/agent/queue"
+	botbrowser "swift/internal/bot/browser"
+
+	"github.com/openai/openai-go/v3"
 )
 
 func TestIsBrowserToolEvent(t *testing.T) {
@@ -29,7 +32,7 @@ func TestIsBrowserToolEvent(t *testing.T) {
 		{core.ChatEvent{Type: core.EventAnswer, ToolName: "browser_open"}, false},
 		{core.ChatEvent{Type: core.EventError, ToolName: "browser_open"}, false},
 	} {
-		if got := isBrowserToolEvent(tc.event); got != tc.want {
+		if got := botbrowser.IsToolEvent(tc.event); got != tc.want {
 			t.Errorf("%s (%q, %q): got %t, want %t", tc.event.Type, tc.event.ToolCall.Function.Name, tc.event.ToolName, got, tc.want)
 		}
 	}
@@ -45,7 +48,6 @@ type fakeWorkerStore struct {
 }
 
 func (f *fakeWorkerStore) GetBot(context.Context, int64) (*Bot, error) { return &Bot{}, nil }
-func (f *fakeWorkerStore) CreateTask(context.Context, *BotTask) error  { return nil }
 func (f *fakeWorkerStore) GetContext(context.Context, int64) (*BotContext, error) {
 	return &BotContext{}, nil
 }
@@ -90,17 +92,6 @@ func (f *fakeWorkerStore) ListActionableBotIDs(ctx context.Context, now, stalePe
 		return f.listActFn(ctx, now, stalePendingBefore, limit)
 	}
 	return nil, nil
-}
-func (f *fakeWorkerStore) UpsertUserSoul(context.Context, int64, string) error { return nil }
-func (f *fakeWorkerStore) ListUserMemories(context.Context, int64) ([]UserMemory, error) {
-	return nil, nil
-}
-func (f *fakeWorkerStore) CreateUserMemory(context.Context, *UserMemory) error { return nil }
-func (f *fakeWorkerStore) UpdateUserMemory(context.Context, int64, int64, string) (bool, error) {
-	return false, nil
-}
-func (f *fakeWorkerStore) DeleteUserMemory(context.Context, int64, int64) (bool, error) {
-	return false, nil
 }
 
 type fakeCoord struct {
@@ -528,5 +519,45 @@ func TestHistoryStoreSaveTriggersLeaseLostOnFencingReject(t *testing.T) {
 	}
 	if !lost.Load() {
 		t.Fatal("摘要保存遇到 ErrJobLeaseLost 应触发 onLeaseLost")
+	}
+}
+
+func TestBrowserFlagMatchesLiveAndHistory(t *testing.T) {
+	bus := core.NewEventBus(nil)
+	ch, unsub, err := bus.Subscribe(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub()
+	var row ChatHistory
+	w := Worker{bus: bus, coord: &fakeCoord{nodeID: "node"}, repo: &fakeWorkerStore{
+		appendHistFn: func(_ context.Context, _ int64, _ string, _ int64, h *ChatHistory) (bool, error) {
+			row = *h
+			return true, nil
+		},
+	}}
+	call := core.ChatEvent{Type: core.EventToolCall, BotID: 1}
+	call.ToolCall.Function.Name = "browser_open"
+	answer := core.NewAnswer("网页标题", 1)
+	answer.Browser = true
+	for _, event := range []core.ChatEvent{
+		botbrowser.RedactEvent(call),
+		botbrowser.RedactEvent(core.NewToolResult("browser_open", openai.ToolMessage("网页来源 https://example.com", "a"), 1)),
+		core.NewToolResult("read_file", openai.ToolMessage("网页来源 https://example.com", "b"), 1),
+		answer,
+	} {
+		w.publish(t.Context(), &BotJob{ID: 1, BotID: 1}, event, nil, nil)
+		history, err := rowToVO(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case live := <-ch:
+			if live.Browser != event.Browser || history.Browser != event.Browser || history.Type != live.Type {
+				t.Fatalf("browser=%t live=%+v history=%+v", event.Browser, live, history)
+			}
+		default:
+			t.Fatal("missing live event")
+		}
 	}
 }

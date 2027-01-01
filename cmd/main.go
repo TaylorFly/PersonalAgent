@@ -12,11 +12,14 @@ import (
 	"time"
 
 	"swift/internal/agent"
-	"swift/internal/agent/browser"
+	agentbrowser "swift/internal/agent/browser"
 	"swift/internal/agent/core"
 	"swift/internal/agent/queue"
 	"swift/internal/agent/sandbox"
 	"swift/internal/bot"
+	botbrowser "swift/internal/bot/browser"
+	"swift/internal/bot/memory"
+	"swift/internal/bot/reminder"
 	"swift/internal/cluster"
 	"swift/internal/config"
 	"swift/internal/router"
@@ -107,20 +110,25 @@ func run() error {
 	userHandler := user.NewUserHandler(userService)
 
 	botRepo := bot.NewBotRepository(db)
+	memoryRepo := memory.NewRepository(db)
+	reminderRepo := reminder.NewRepository(db)
+	memoryHandler := memory.NewHandler(memory.NewService(memoryRepo))
+	reminderHandler := reminder.NewHandler(reminder.NewService(reminderRepo))
+
 	aead, err := config.BrowserStateCipher()
 	if err != nil {
 		return err
 	}
-	browserMgr, err := browser.NewManager(rootCtx, cfg.NodeID, bot.NewProfileStore(botRepo, aead))
+	browserMgr, err := agentbrowser.NewManager(rootCtx, cfg.NodeID, botbrowser.NewProfileStore(db, aead))
 	if err != nil {
 		return err
 	}
 	defer browserMgr.Close()
 
-	browsing := bot.NewBrowsing(browserMgr, botRepo, rdb)
+	browsing := botbrowser.NewBrowsing(browserMgr, botbrowser.NewDBStore(db), rdb)
 	dispatcher := queue.NewDispatcher(coord)
 	botService := bot.NewBotService(botRepo, dispatcher, coord)
-	botHandler := bot.NewBotHandler(botService, bus, browsing)
+	botHandler := bot.NewBotHandler(botService, bus)
 	var notifier bot.EventNotifier
 	if cfg.Telegram.Token != "" {
 		if cfg.Telegram.UserID <= 0 || cfg.Telegram.BotID <= 0 {
@@ -138,7 +146,7 @@ func run() error {
 	}
 
 	botWorker := bot.NewWorker(
-		botRepo, ag, bus, dispatcher, sandboxMgr, browsing, coord, cfg.TavilySearchAPIKey, notifier,
+		botRepo, reminderRepo, memoryRepo, ag, bus, dispatcher, sandboxMgr, browsing, coord, cfg.TavilySearchAPIKey, notifier,
 		cfg.Worker.Concurrency, cfg.Worker.IdleTimeout,
 	)
 
@@ -153,14 +161,17 @@ func run() error {
 	coord.StartHeartbeat(rootCtx)
 
 	// 定时任务：每 30 秒扫一次 bot_tasks，到点的持久化进 bot_jobs 并唤醒归属节点
-	scheduler := bot.NewScheduler(botRepo, dispatcher)
+	scheduler := reminder.NewScheduler(reminderRepo, dispatcher)
 	go scheduler.Run(rootCtx)
 
 	r := router.NewRouter(&router.Deps{
-		User:    userHandler,
-		Bot:     botHandler,
-		Repo:    botRepo,
-		Manager: jwtMgr,
+		User:     userHandler,
+		Bot:      botHandler,
+		Browser:  browsing,
+		Reminder: reminderHandler,
+		Memory:   memoryHandler,
+		Repo:     botRepo,
+		Manager:  jwtMgr,
 	})
 
 	srv := &http.Server{

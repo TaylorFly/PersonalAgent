@@ -1,4 +1,4 @@
-package bot
+package reminder
 
 import (
 	"errors"
@@ -38,27 +38,26 @@ func TestAdvanceTaskAndCreateJob(t *testing.T) {
 				return err
 			}
 		}
-		repo := NewBotRepository(conn)
-		task := BotTask{BotID: 1, UserID: 1, Prompt: "提醒", Enabled: true, NextRunAt: time.Now().Truncate(time.Second)}
-		if err := repo.CreateTask(t.Context(), &task); err != nil {
+		repo := NewRepository(conn)
+		task := Task{BotID: 1, UserID: 1, Prompt: "提醒", Enabled: true, NextRunAt: time.Now().Truncate(time.Second)}
+		if err := repo.Create(t.Context(), &task); err != nil {
 			return err
 		}
-		if err := conn.Create(&BotJob{BotID: task.BotID, Status: JobStatusPending}).Error; err != nil {
+		if err := conn.Create(&cronJob{BotID: task.BotID, Status: "pending"}).Error; err != nil {
 			return err
 		}
 
 		next := task.NextRunAt.Add(time.Hour)
-		if _, err := repo.AdvanceTaskAndCreateJob(t.Context(), task, next, true, 1); !errors.Is(err, queue.ErrBusy) {
+		if _, err := repo.AdvanceAndCreateJob(t.Context(), task, next, true, 1); !errors.Is(err, queue.ErrBusy) {
 			t.Fatalf("队列已满，应回滚事务，得到 %v", err)
 		}
 
-		// 放宽队列上限后，用原来的 next_run_at 重试，只有上次更新回滚了才能抢占成功。
-		job, err := repo.AdvanceTaskAndCreateJob(t.Context(), task, next, true, 2)
-		if err != nil || job == nil || job.ID == 0 || job.Source != SourceCron {
-			t.Fatalf("重试入队失败: %+v, %v", job, err)
+		jobID, err := repo.AdvanceAndCreateJob(t.Context(), task, next, true, 2)
+		if err != nil || jobID == 0 {
+			t.Fatalf("重试入队失败: jobID=%d, %v", jobID, err)
 		}
-		if job, err := repo.AdvanceTaskAndCreateJob(t.Context(), task, next, true, 2); err != nil || job != nil {
-			t.Fatalf("已提交的周期应跳过: %+v, %v", job, err)
+		if jobID, err := repo.AdvanceAndCreateJob(t.Context(), task, next, true, 2); err != nil || jobID != 0 {
+			t.Fatalf("已提交的周期应跳过: jobID=%d, %v", jobID, err)
 		}
 		return nil
 	})

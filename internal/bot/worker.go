@@ -17,6 +17,9 @@ import (
 	"swift/internal/agent/queue"
 	"swift/internal/agent/sandbox"
 	"swift/internal/agent/tools"
+	botbrowser "swift/internal/bot/browser"
+	"swift/internal/bot/memory"
+	"swift/internal/bot/reminder"
 )
 
 const (
@@ -31,9 +34,8 @@ const (
 )
 
 type workerStore interface {
-	taskStore
 	contextStore
-	memoryStore
+	GetBot(ctx context.Context, botID int64) (*Bot, error)
 	AppendHistoryForJob(ctx context.Context, jobID int64, nodeID string, epoch int64, chatHistory *ChatHistory) (bool, error)
 	ListHistory(ctx context.Context, botID int64, limit int) ([]ChatHistory, error)
 	ClaimNextJob(ctx context.Context, botID int64, nodeID string, leaseTTL time.Duration, maxAttempts int) (*BotJob, error)
@@ -59,7 +61,9 @@ type EventNotifier interface {
 
 // Worker 负责唤醒消费、数据库任务抢占与租约续约、兜底扫库恢复、沙箱获取与休眠以及 Agent 执行。
 type Worker struct {
-	browsing    *Browsing
+	browsing    *botbrowser.Browsing
+	reminders   reminder.Store
+	memories    memory.Store
 	repo        workerStore
 	agent       *agent.Agent
 	bus         *core.EventBus
@@ -82,11 +86,13 @@ type Worker struct {
 
 func NewWorker(
 	repo workerStore,
+	reminders reminder.Store,
+	memories memory.Store,
 	ag *agent.Agent,
 	bus *core.EventBus,
 	dispatcher *queue.Dispatcher,
 	sandboxes *sandbox.Manager,
-	browsing *Browsing,
+	browsing *botbrowser.Browsing,
 	coord botCoordinator,
 	tavilyKey string,
 	notifier EventNotifier,
@@ -95,6 +101,8 @@ func NewWorker(
 ) *Worker {
 	w := &Worker{
 		repo:               repo,
+		reminders:          reminders,
+		memories:           memories,
 		agent:              ag,
 		bus:                bus,
 		queue:              dispatcher,
@@ -358,14 +366,21 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 		}
 		return box, nil
 	})
-	registerRemind(w.repo, job.BotID, reg)
+	if w.reminders != nil {
+		reminder.RegisterTools(w.reminders, userID, job.BotID, reg)
+	}
 	var instructions string
 	browsed := false
-	userTask := job.Source == SourceUser && job.UserID > 0
+	userTask := job.Source == SourceUser && userID > 0
 	if userTask {
-		sidebar, release := w.registerBrowser(ctx, job, reg) // 注册浏览器工具
-		defer release()
-		instructions = agent.BrowserCapabilities() + sidebar
+		if w.memories != nil {
+			memory.RegisterChatTools(w.memories, userID, reg)
+		}
+		if w.browsing != nil {
+			sidebar, release := w.browsing.RegisterTools(ctx, userID, job.BotID, job.ID, job.Epoch, reg, w.emitBus)
+			defer release()
+			instructions = agent.BrowserCapabilities() + sidebar
+		}
 	}
 	tools.RegisterTavily(reg, w.tavilyKey)
 
@@ -373,7 +388,7 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 		Instructions: instructions,
 		BotID:        job.BotID,
 		Reg:          reg,
-		Memory:       loadMemorySnapshot(ctx, w.repo, userID),
+		Memory:       memory.LoadSnapshot(ctx, w.memories, userID),
 		Question:     job.Content,
 		Store: historyStore{
 			repo:        w.repo,
@@ -391,8 +406,8 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 			ce = core.NewError(errors.New("已停止"), job.BotID)
 		}
 		if userTask {
-			if isBrowserToolEvent(ce) {
-				ce = browserEvent(ce)
+			if botbrowser.IsToolEvent(ce) {
+				ce = botbrowser.RedactEvent(ce)
 				browsed = true
 			} else if ce.Type == core.EventAnswer {
 				ce.Browser = browsed
@@ -414,9 +429,9 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 	}
 
 	// 对话结束后整理用户级长期记忆：仅注入宿主侧记忆工具，不进入沙箱，也不在租约失效或取消后写入。如果本轮调用过浏览器工具，则不写入，以免污染
-	if !browsed && ctx.Err() == nil && (leaseLost == nil || !leaseLost.Load()) && userID > 0 {
-		memSnap := loadMemorySnapshot(ctx, w.repo, userID)
-		memReg := newMemoryRegistry(w.repo, userID)
+	if !browsed && w.memories != nil && ctx.Err() == nil && (leaseLost == nil || !leaseLost.Load()) && userID > 0 {
+		memSnap := memory.LoadSnapshot(ctx, w.memories, userID)
+		memReg := memory.NewRefineRegistry(w.memories, userID)
 		if err := w.agent.RefineMemory(ctx, memReg, job.BotID, memSnap, w.transcript(ctx, job.BotID)); err != nil {
 			if ctx.Err() != nil {
 				logger.Debug("整理记忆已中止", "err", err)
@@ -427,17 +442,6 @@ func (w *Worker) runJobBody(ctx context.Context, job *BotJob, leaseLost *atomic.
 	}
 	logger.Debug("bot 任务执行结束", "duration", time.Since(started))
 	return runErr
-}
-
-func isBrowserToolEvent(ce core.ChatEvent) bool {
-	switch ce.Type {
-	case core.EventToolCall:
-		return strings.HasPrefix(ce.ToolCall.Function.Name, "browser_")
-	case core.EventToolResult:
-		return strings.HasPrefix(ce.ToolName, "browser_")
-	default:
-		return false
-	}
 }
 
 // HibernateBot 在会话空闲超时后触发：销毁容器、打包上传 OSS、清理本地目录并释放节点映射。
@@ -572,7 +576,7 @@ func (w *Worker) transcript(ctx context.Context, botID int64) string {
 	}
 	var b strings.Builder
 	for _, row := range rows {
-		if isBrowserRow(row) || row.Role == RoleSystem || strings.TrimSpace(row.Content) == "" {
+		if botbrowser.IsPayload(row.Payload) || row.Role == RoleSystem || strings.TrimSpace(row.Content) == "" {
 			continue
 		}
 		fmt.Fprintf(&b, "%s: %s\n", row.Role, truncate(row.Content, 500))
