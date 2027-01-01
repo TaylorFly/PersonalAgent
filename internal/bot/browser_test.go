@@ -6,10 +6,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/openai/openai-go/v3"
 	"swift/internal/agent/browser"
 	"swift/internal/agent/core"
 	"swift/internal/agent/tools"
+
+	"github.com/openai/openai-go/v3"
 )
 
 type browserStore struct {
@@ -59,18 +60,21 @@ func TestBrowserFrameKey(t *testing.T) {
 }
 
 func TestRegisterBrowserSidebarInstructions(t *testing.T) {
-	w := Worker{browsing: &Browsing{}}
+	b := NewBrowsing(nil, nil, nil)
+	w := Worker{browsing: b}
 	job := BotJob{UserID: 1, BotID: 2}
 	owner := browserOwner{job.UserID, job.BotID}
 	for _, tc := range []struct {
 		mode pageMode
 		want string
 	}{
-		{jobPage, ""},
-		{manualPage, "用户正在手动操作"},
-		{sharedPage, "用户已交还当前页"},
+		{modeAgent, ""},
+		{modeManual, "用户正在手动操作"},
+		{modeShared, "用户已交还当前页"},
 	} {
-		w.browsing.pages.Store(owner, &livePage{mode: tc.mode})
+		b.mu.Lock()
+		b.pages[owner] = &botPage{mode: tc.mode}
+		b.mu.Unlock()
 		hint, release := w.registerBrowser(t.Context(), &job, tools.NewRegistry())
 		release()
 		if (tc.want == "" && hint != "") || !strings.Contains(hint, tc.want) {
@@ -80,7 +84,8 @@ func TestRegisterBrowserSidebarInstructions(t *testing.T) {
 }
 
 func TestBrowserWithoutPageOnlyOpenCanCreateTab(t *testing.T) {
-	w := Worker{browsing: &Browsing{}}
+	b := NewBrowsing(nil, nil, nil)
+	w := Worker{browsing: b}
 	job := BotJob{UserID: 1, BotID: 2}
 	reg := tools.NewRegistry()
 	_, release := w.registerBrowser(t.Context(), &job, reg)
@@ -95,14 +100,15 @@ func TestBrowserWithoutPageOnlyOpenCanCreateTab(t *testing.T) {
 		} else if err == nil || !strings.Contains(err.Error(), "browser_open") {
 			t.Fatalf("%s without a tab: %v", name, err)
 		}
-		if _, ok := w.browsing.pages.Load(browserOwner{job.UserID, job.BotID}); ok {
+		if b.hasPage(browserOwner{job.UserID, job.BotID}) {
 			t.Fatalf("%s left an empty page", name)
 		}
 	}
 }
 
 func TestBrowserCanceledCall(t *testing.T) {
-	w := Worker{browsing: &Browsing{}}
+	b := NewBrowsing(nil, nil, nil)
+	w := Worker{browsing: b}
 	job := BotJob{UserID: 1, BotID: 2}
 	owner := browserOwner{job.UserID, job.BotID}
 	reg := tools.NewRegistry()
@@ -117,16 +123,21 @@ func TestBrowserCanceledCall(t *testing.T) {
 	if _, err := reg.Run(ctx, "browser_snapshot", nil); err != context.Canceled {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
-	if _, ok := w.browsing.pages.Load(owner); ok {
+	if b.hasPage(owner) {
 		t.Fatal("canceled call left an empty page")
 	}
 
-	page := &livePage{mode: manualPage, tab: &browser.Tab{}}
-	w.browsing.pages.Store(owner, page)
+	page := &botPage{mode: modeManual, tab: &browser.Tab{}}
+	b.mu.Lock()
+	b.pages[owner] = page
+	b.mu.Unlock()
 	if _, err := reg.Run(ctx, "browser_snapshot", nil); err != context.Canceled {
 		t.Fatalf("expected cancellation on manual page, got %v", err)
 	}
-	if current, _ := w.browsing.pages.Load(owner); current != page || page.mode != manualPage {
+	b.mu.Lock()
+	current := b.pages[owner]
+	b.mu.Unlock()
+	if current != page || page.mode != modeManual {
 		t.Fatal("canceled call retired the user's page")
 	}
 }
@@ -193,22 +204,31 @@ func TestBrowserFlagMatchesLiveAndHistory(t *testing.T) {
 	}
 }
 
-func TestLockPageDuringRetirement(t *testing.T) {
-	var b Browsing
+func TestLockExistingDuringClose(t *testing.T) {
+	b := NewBrowsing(nil, nil, nil)
 	owner := browserOwner{1, 2}
-	for range 8 {
-		t.Run("waiter", func(t *testing.T) {
-			t.Parallel()
-			for range 100 {
-				page := b.lockPage(owner)
-				current, _ := b.pages.Load(owner)
-				if current != page || page.mode != jobPage {
-					page.Unlock()
-					t.Fatal("locked a retired page")
+	for range 100 {
+		p := &botPage{mode: modeAgent}
+		b.mu.Lock()
+		b.pages[owner] = p
+		b.mu.Unlock()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if locked := b.lockExisting(owner); locked != nil {
+				if locked.closed {
+					t.Error("lockExisting returned a closed page")
 				}
-				b.retirePage(owner, page)
-				page.Unlock()
+				locked.mu.Unlock()
 			}
-		})
+		}()
+		p.mu.Lock()
+		_ = b.closePageLocked(owner, p)
+		p.mu.Unlock()
+		<-done
+		if b.hasPage(owner) {
+			t.Fatal("closed page remained in map")
+		}
 	}
 }

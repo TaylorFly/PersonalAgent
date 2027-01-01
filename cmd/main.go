@@ -106,18 +106,18 @@ func run() error {
 	userService := user.NewUserService(userRepo, jwtMgr)
 	userHandler := user.NewUserHandler(userService)
 
-	browserMgr, err := browser.NewManager(rootCtx, cfg.NodeID)
-	if err != nil {
-		return err
-	}
-	defer browserMgr.Close()
+	botRepo := bot.NewBotRepository(db)
 	aead, err := config.BrowserStateCipher()
 	if err != nil {
 		return err
 	}
+	browserMgr, err := browser.NewManager(rootCtx, cfg.NodeID, bot.NewProfileStore(botRepo, aead))
+	if err != nil {
+		return err
+	}
+	defer browserMgr.Close()
 
-	botRepo := bot.NewBotRepository(db)
-	browsing := bot.NewBrowsing(browserMgr, botRepo, rdb, aead)
+	browsing := bot.NewBrowsing(browserMgr, botRepo, rdb)
 	dispatcher := queue.NewDispatcher(coord)
 	botService := bot.NewBotService(botRepo, dispatcher, coord)
 	botHandler := bot.NewBotHandler(botService, bus, browsing)

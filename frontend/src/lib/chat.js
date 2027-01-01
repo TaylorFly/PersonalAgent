@@ -70,7 +70,7 @@ export function applyEvent(chat, ev, live = true) {
 export function useChat() {
   const [sessions, setSessions] = useState([])
   const [activeId, setActiveId] = useState('')
-  const active = sessions.find(chat => chat.id === activeId) || sessions[0]
+  const active = sessions.find(chat => chat.id === activeId) || null
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(true)
   const [creating, setCreating] = useState(false)
@@ -212,7 +212,7 @@ export function useChat() {
   return {
     sessions, active, notice, creating, loading: loading || !!(active && !active.ready),
     create, remove, send,
-    select(chat) { setActiveId(chat.id); setNotice('') },
+    select(chat) { setActiveId(chat ? chat.id : ''); setNotice('') },
     stop() { api.bots.stop(active.id).catch(e => fail(e, '停止失败')) },
   }
 }

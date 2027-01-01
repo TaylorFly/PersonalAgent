@@ -58,41 +58,39 @@ func TestBrowserProfileMySQL(t *testing.T) {
 	defer db.Delete(&u)
 	check(db.Create(&other).Error)
 	defer db.Delete(&other)
-	a := &browserProfile{repo: repo, aead: aead, user: u.ID}
-	b := &browserProfile{repo: repo, aead: aead, user: u.ID}
-	c := &browserProfile{repo: repo, aead: aead, user: other.ID}
+	store := NewProfileStore(repo, aead)
 	state := json.RawMessage(`{"cookies":[{"name":"test","value":"secret"}],"origins":[]}`)
 	empty := json.RawMessage(`{"cookies":[],"origins":[]}`)
-	first, err := a.Load(ctx)
+	first, err := store.Load(ctx, u.ID)
 	check(err)
 	if first != nil {
 		t.Fatal("unexpected state for new user")
 	}
-	check(a.Save(ctx, state))
+	check(store.Save(ctx, u.ID, state))
 	var sealed []byte
 	check(pool.QueryRow("SELECT ciphertext FROM browser_profiles WHERE user_id=?", u.ID).Scan(&sealed))
 	if len(sealed) == 0 || bytes.Contains(sealed, []byte("secret")) {
 		t.Fatal("missing or plaintext cookie")
 	}
-	restored, err := b.Load(ctx)
+	restored, err := store.Load(ctx, u.ID)
 	check(err)
 	if !bytes.Equal(state, restored) {
 		t.Fatal("second bot did not restore state")
 	}
-	check(b.Save(ctx, empty))
-	after, err := a.Load(ctx)
+	check(store.Save(ctx, u.ID, empty))
+	after, err := store.Load(ctx, u.ID)
 	check(err)
 	if !bytes.Equal(after, empty) {
 		t.Fatal("logout not persisted")
 	}
-	first, err = c.Load(ctx)
+	first, err = store.Load(ctx, other.ID)
 	check(err)
 	if first != nil {
 		t.Fatal("another user's cookies restored")
 	}
 	_, err = pool.Exec("INSERT INTO browser_profiles (user_id,ciphertext) VALUES (?,?)", other.ID, sealed)
 	check(err)
-	if _, err = c.Load(ctx); err == nil {
+	if _, err = store.Load(ctx, other.ID); err == nil {
 		t.Fatal("accepted another user's ciphertext")
 	}
 }

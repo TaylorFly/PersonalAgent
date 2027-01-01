@@ -2,7 +2,6 @@ package bot
 
 import (
 	"context"
-	"crypto/cipher"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,21 +23,42 @@ import (
 
 type browserOwner struct{ user, bot int64 }
 
-// Browsing 按用户和 Bot 管理标签页，协调 Agent 和侧栏对同一页面的操作。
+type pageMode uint8
+
+const (
+	modeAgent  pageMode = iota // Agent 任务独占，任务结束自动关闭
+	modeManual                 // 用户在侧栏接管，Agent 只能读取页面文字
+	modeShared                 // 用户已交还控制权，Agent 可操作，侧栏持续显示画面
+)
+
+// botPage 表示一个已打开的 Bot 浏览器页面。
+// 锁序约定：允许持有 p.mu 时短暂获取 b.mu，禁止反向加锁。
+type botPage struct {
+	mu     sync.Mutex
+	tab    *browser.Tab
+	mode   pageMode
+	jobID  int64       // modeAgent 时记录创建该页的任务 ID
+	idle   *time.Timer // 仅侧栏连接期间有效，Agent 与用户操作共用
+	closed bool
+}
+
+// Browsing 按 (userID, botID) 协调 Agent 和侧栏对同一页面的访问。
+// pages 中只保存已创建的活跃页面，关闭后立即移除。
 type Browsing struct {
-	pages   sync.Map // browserOwner -> *livePage
-	aead    cipher.AEAD
+	mu      sync.Mutex // 只保护 pages 映射和 mode 字段读取，绝不跨网络 I/O 持有
+	pages   map[browserOwner]*botPage
 	manager *browser.Manager
 	repo    *BotRepository
-	redis   *redis.Client // 负责浏览器预览截图缓存
+	redis   *redis.Client // 缓存浏览器预览截图
 }
 
-func NewBrowsing(manager *browser.Manager, repo *BotRepository, rdb *redis.Client, aead cipher.AEAD) *Browsing {
-	return &Browsing{aead: aead, manager: manager, repo: repo, redis: rdb}
-}
-
-func (b *Browsing) newTab(ctx context.Context, user int64, preview func([]byte)) (*browser.Tab, error) {
-	return b.manager.NewTab(ctx, user, preview, &browserProfile{repo: b.repo, aead: b.aead, user: user})
+func NewBrowsing(manager *browser.Manager, repo *BotRepository, rdb *redis.Client) *Browsing {
+	return &Browsing{
+		pages:   make(map[browserOwner]*botPage),
+		manager: manager,
+		repo:    repo,
+		redis:   rdb,
+	}
 }
 
 func frameKey(botID, jobID, epoch int64) string {
@@ -80,7 +100,6 @@ func browserEvent(ce core.ChatEvent) core.ChatEvent {
 		ce.ToolCall.Function.Arguments = "{}"
 	case core.EventToolResult:
 		text, id := core.ToolResultOf(ce.ToolResult)
-		// Cut返回before, after, find, 分别是分隔符前后的string和是否找到
 		if _, rest, ok := strings.Cut(text, "\n"); ok && strings.HasPrefix(text, "外部网页资料") {
 			url, _, _ := strings.Cut(rest, "\n")
 			text = "网页来源 " + url
@@ -93,7 +112,6 @@ func browserEvent(ce core.ChatEvent) core.ChatEvent {
 
 func lastBrowserURL(rows []ChatHistory) string {
 	for _, row := range slices.Backward(rows) {
-
 		if row.Role != RoleTool || !isBrowserRow(row) {
 			continue
 		}
@@ -110,146 +128,224 @@ func lastBrowserURL(rows []ChatHistory) string {
 	return ""
 }
 
-type pageMode uint8
-
-const (
-	jobPage     pageMode = iota // 默认状态，由当前任务独占。
-	manualPage                  // 用户在侧栏接管，Agent 只能读取页面。
-	sharedPage                  // 用户已交还控制权，Agent 可操作，侧栏仍连接。
-	retiredPage                 // 页面已移除，等待锁的调用方需重新查找。
-)
-
-// livePage 的锁只保护单次操作，用户可以在两次工具调用之间接管页面。
-type livePage struct {
-	sync.Mutex
-	tab  *browser.Tab
-	mode pageMode
-	idle *time.Timer // 仅在侧栏连接期间计时，Agent 和用户共用
+func (b *Browsing) hasPage(owner browserOwner) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.pages[owner] != nil
 }
 
-// lockPage 返回已加锁的页面，调用方负责解锁。主要是考虑到Agent正在操作的时候用户接管，需要先等Agent完成之后
-func (b *Browsing) lockPage(owner browserOwner) *livePage {
-	for {
-		value, _ := b.pages.LoadOrStore(owner, &livePage{})
-		page := value.(*livePage)
-		page.Lock()
-		if page.mode != retiredPage {
-			return page
+func (b *Browsing) setModeLocked(p *botPage, mode pageMode) {
+	b.mu.Lock()
+	p.mode = mode
+	b.mu.Unlock()
+}
+
+// lockExisting 查找并锁定已打开的页面；不存在或已关闭时返回 nil。
+func (b *Browsing) lockExisting(owner browserOwner) *botPage {
+	b.mu.Lock()
+	p := b.pages[owner]
+	b.mu.Unlock()
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	return p
+}
+
+// openAndLock 创建新标签页并登记到 pages，返回已加锁的页面。
+func (b *Browsing) openAndLock(ctx context.Context, owner browserOwner, mode pageMode, jobID int64) (*botPage, error) {
+	tab, err := b.manager.OpenTab(ctx, owner.user)
+	if err != nil {
+		return nil, err
+	}
+	p := &botPage{tab: tab, mode: mode, jobID: jobID}
+	p.mu.Lock()
+
+	b.mu.Lock()
+	if b.pages[owner] != nil {
+		b.mu.Unlock()
+		p.mu.Unlock()
+		_ = tab.Close()
+		return nil, browser.ErrBusy
+	}
+	if b.pages == nil {
+		b.pages = make(map[browserOwner]*botPage)
+	}
+	b.pages[owner] = p
+	b.mu.Unlock()
+	return p, nil
+}
+
+// closePageLocked 从 pages 移除页面并关闭标签页，调用方需持有 p.mu。
+func (b *Browsing) closePageLocked(owner browserOwner, p *botPage) error {
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+
+	b.mu.Lock()
+	if b.pages[owner] == p {
+		delete(b.pages, owner)
+	}
+	b.mu.Unlock()
+
+	if p.tab != nil {
+		return p.tab.Close()
+	}
+	return nil
+}
+
+func (b *Browsing) sidebarHint(owner browserOwner) string {
+	b.mu.Lock()
+	p := b.pages[owner]
+	var mode pageMode
+	has := p != nil
+	if has {
+		mode = p.mode
+	}
+	b.mu.Unlock()
+	if !has {
+		return ""
+	}
+	switch mode {
+	case modeManual:
+		return "用户正在手动操作本对话的侧栏。可用 browser_snapshot 查看文字，操作前请用户点击“完成并交还”。"
+	case modeShared:
+		return "用户已交还当前页。继续任务时先用 browser_snapshot 获取当前控件编号，直接操作原页。除非用户要求跳转，不要重新打开或关闭网页。"
+	default:
+		return ""
+	}
+}
+
+// agentAction 执行一次 Agent 浏览器工具调用，并在 Agent 独占模式下返回可选预览截图。
+func (b *Browsing) agentAction(ctx context.Context, owner browserOwner, jobID int64, op browser.Action, value, ref string) (tools.Result, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return tools.Result{}, nil, err
+	}
+
+	p := b.lockExisting(owner)
+	created := false
+	if p == nil {
+		if op == browser.ActionClose {
+			return tools.Result{Text: "页面已释放"}, nil, nil
 		}
-		page.Unlock()
+		if op != browser.ActionOpen {
+			return tools.Result{}, nil, errors.New("请先调用 browser_open")
+		}
+		var err error
+		p, err = b.openAndLock(ctx, owner, modeAgent, jobID)
+		if err != nil {
+			return tools.Result{}, nil, err
+		}
+		created = true
+	}
+	defer p.mu.Unlock()
+
+	// 等待页面锁期间，任务可能已被取消。
+	if err := ctx.Err(); err != nil {
+		if created {
+			_ = b.closePageLocked(owner, p)
+		}
+		return tools.Result{}, nil, err
+	}
+
+	switch p.mode {
+	case modeManual:
+		if op != browser.ActionSnapshot {
+			return tools.Result{}, nil, errors.New("用户正在接管，只能用 browser_snapshot 查看页面。操作前请用户点击“完成并交还”")
+		}
+		p.idle.Reset(browserIdleTimeout)
+		text, err := p.tab.ReadPage(ctx)
+		return tools.Result{Text: text}, nil, err
+
+	case modeShared:
+		p.idle.Reset(browserIdleTimeout)
+		if op == browser.ActionClose {
+			if err := p.tab.Close(); err != nil {
+				return tools.Result{}, nil, err
+			}
+			return tools.Result{Text: "共享页面已关闭"}, nil, nil
+		}
+
+	case modeAgent:
+		if p.jobID != jobID {
+			return tools.Result{}, nil, browser.ErrBusy
+		}
+		if op == browser.ActionClose {
+			if err := b.closePageLocked(owner, p); err != nil {
+				return tools.Result{}, nil, err
+			}
+			return tools.Result{Text: "页面已释放"}, nil, nil
+		}
+	}
+
+	snap, err := p.tab.Do(ctx, op, value, ref)
+	if p.mode == modeAgent && !p.tab.Active() {
+		_ = b.closePageLocked(owner, p)
+	}
+	res := tools.Result{Text: snap.Text}
+	if snap.MarkedImage != "" {
+		res.ImageURL = "data:image/jpeg;base64," + snap.MarkedImage
+	}
+	var preview []byte
+	if err == nil && p.mode == modeAgent {
+		preview = snap.PreviewImage
+	}
+	return res, preview, err
+}
+
+// releaseJob 仅关闭仍由该任务独占的页面；已被侧栏接管的页面交由侧栏管理。
+func (b *Browsing) releaseJob(owner browserOwner, jobID int64) {
+	p := b.lockExisting(owner)
+	if p == nil {
+		return
+	}
+	defer p.mu.Unlock()
+	if p.mode == modeAgent && p.jobID == jobID {
+		_ = b.closePageLocked(owner, p)
 	}
 }
 
-// retirePage 只关闭当前 Bot 的标签页，调用方需持有页面锁。
-func (b *Browsing) retirePage(owner browserOwner, page *livePage) {
-	if page.tab != nil {
-		page.tab.Close()
+func (b *Browsing) savePreview(ctx context.Context, key string, image []byte) bool {
+	if b.redis == nil {
+		return false
 	}
-	page.mode = retiredPage
-	b.pages.Delete(owner)
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return b.redis.Set(short, key, image, time.Minute).Err() == nil
 }
 
 // registerBrowser 等到首次 browser_open 才创建标签页，普通对话无需启动容器。
 func (w *Worker) registerBrowser(ctx context.Context, job *BotJob, reg *tools.Registry) (string, func()) {
-	b := w.browsing
 	owner := browserOwner{job.UserID, job.BotID}
-	var instructions string
-	// 判断是否用户正在操作
-	if value, ok := b.pages.Load(owner); ok {
-		page := value.(*livePage)
-		page.Lock()
-		mode := page.mode // TODO: 跟踪mode
-		page.Unlock()
-		switch mode {
-		case manualPage:
-			instructions = "用户正在手动操作本对话的侧栏。可用 browser_snapshot 查看文字，操作前请用户点击“完成并交还”。"
-		case sharedPage:
-			instructions = "用户已交还当前页。继续任务时先用 browser_snapshot 获取当前控件编号，直接操作原页。除非用户要求跳转，不要重新打开或关闭网页。"
-		}
-	}
-
 	key := frameKey(job.BotID, job.ID, job.Epoch)
 	seq := 0
-	var owned *livePage
+
 	tools.RegisterBrowser(reg, func(call context.Context, op browser.Action, value, ref string) (tools.Result, error) {
-		page := b.lockPage(owner)
-		defer page.Unlock()
-		// 等待页面锁期间，Worker 可能已取消任务。
-		if err := call.Err(); err != nil {
-			if page.tab == nil {
-				b.retirePage(owner, page)
-			}
-			return tools.Result{}, err
-		}
-		switch {
-		case page.mode == manualPage:
-			if op != browser.ActionSnapshot {
-				return tools.Result{}, errors.New("用户正在接管，只能用 browser_snapshot 查看页面。操作前请用户点击“完成并交还”")
-			}
-			page.idle.Reset(browserIdleTimeout)
-			text, err := page.tab.ReadPage(call)
-			return tools.Result{Text: text}, err
-		case page.mode == sharedPage:
-			page.idle.Reset(browserIdleTimeout)
-			if op == browser.ActionClose {
-				if err := page.tab.Close(); err != nil {
-					return tools.Result{}, err
-				}
-				return tools.Result{Text: "共享页面已关闭"}, nil
-			}
-		case page.tab == nil:
-			if op != browser.ActionOpen {
-				b.retirePage(owner, page)
-				if op == browser.ActionClose {
-					return tools.Result{Text: "页面已释放"}, nil
-				}
-				return tools.Result{}, errors.New("请先调用 browser_open")
-			}
-			tab, err := b.newTab(call, job.UserID, func(image []byte) {
-				if page.mode != jobPage {
-					return
-				}
-				// Redis 只保留最新截图，SSE 通知前端通过 Preview 接口拉取图片。
-				short, cancel := context.WithTimeout(ctx, time.Second)
-				defer cancel()
-				if err := b.redis.Set(short, key, image, time.Minute).Err(); err != nil {
-					return
-				}
-				seq++
-				w.emitBus(core.ChatEventVO{Type: core.EventBrowserPreview, BotID: job.BotID, Payload: fmt.Sprintf("%d/%d/%d", job.ID, job.Epoch, seq), At: time.Now()})
+		res, preview, err := w.browsing.agentAction(call, owner, job.ID, op, value, ref)
+		if err == nil && len(preview) > 0 && w.browsing.savePreview(ctx, key, preview) {
+			seq++
+			w.emitBus(core.ChatEventVO{
+				Type:    core.EventBrowserPreview,
+				BotID:   job.BotID,
+				Payload: fmt.Sprintf("%d/%d/%d", job.ID, job.Epoch, seq),
+				At:      time.Now(),
 			})
-			if err != nil {
-				b.retirePage(owner, page)
-				return tools.Result{}, err
-			}
-			page.tab = tab
-			owned = page
-		case page != owned:
-			return tools.Result{}, browser.ErrBusy
 		}
-		snapshot, err := page.tab.Do(call, op, value, ref)
-		result := tools.Result{Text: snapshot.Text}
-		if snapshot.MarkedImage != "" {
-			result.ImageURL = "data:image/jpeg;base64," + snapshot.MarkedImage
-		}
-		if op == browser.ActionClose {
-			page.tab = nil
-			b.retirePage(owner, page)
-		}
-		return result, err
+		return res, err
 	})
-	return instructions, func() {
-		if owned != nil {
-			owned.Lock()
-			if owned.mode == jobPage {
-				b.retirePage(owner, owned)
-			}
-			owned.Unlock()
-		}
-		if seq > 0 {
+
+	release := func() {
+		w.browsing.releaseJob(owner, job.ID)
+		if seq > 0 && w.browsing.redis != nil {
 			cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			b.redis.Del(cleanup, key)
+			w.browsing.redis.Del(cleanup, key)
 		}
 	}
+	return w.browsing.sidebarHint(owner), release
 }

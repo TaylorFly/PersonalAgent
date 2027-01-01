@@ -44,64 +44,62 @@ type Frame struct {
 	Image   []byte `json:"image"`
 }
 
-// Active 判断 Tab 是否仍持有资源且生命周期未结束，供侧栏决定能否复用。它不会探测网页状态。
-func (b *Tab) Active() bool {
-	return b.owner.Err() == nil
-}
-
-// Control 执行侧栏发来的单次 input 并返回更新后的画面。
-// ctx 控制本次请求。InputFinish 会保存网站状态，成功后由上层交还控制权。
-func (b *Tab) Control(ctx context.Context, input Input) (Frame, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.owner.Err() != nil {
+// Manual 执行一次侧栏交互（鼠标、键盘、导航或取帧）并返回最新画面。
+func (t *Tab) Manual(ctx context.Context, input Input) (Frame, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed.Load() || t.session.ctx.Err() != nil {
 		return Frame{}, errors.New("浏览会话已结束")
 	}
-	b.saveOnClose = true
-	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
-	defer cancel()
-	msg := command{Op: opManual, Input: &input}
-	if input.Kind == InputFinish {
-		msg = command{Op: opComplete}
-	}
-	out, err := b.page.call(ctx, msg)
-	// 原操作可能已在网页上生效。中断后只重新取帧，避免重复点击或输入。
-	for retry := 0; err == nil && retry < 2 && msg.Op == opManual && (out.Error == "FRAME_INTERRUPTED" || out.Error == "INPUT_INTERRUPTED"); retry++ {
+
+	out, err := t.call(ctx, 22*time.Second, command{Op: opManual, Input: &input})
+	// 原操作可能已在网页上生效；画面中断时只重新取帧，避免重复点击或输入。
+	for retry := 0; err == nil && retry < 2 && (out.Error == "FRAME_INTERRUPTED" || out.Error == "INPUT_INTERRUPTED"); retry++ {
 		slog.Warn("接管画面暂时不可用，重新取帧", "reason", out.Error)
 		select {
 		case <-ctx.Done():
 			return Frame{}, ctx.Err()
 		case <-time.After(150 * time.Millisecond):
 		}
-		out, err = b.page.call(ctx, command{Op: opManual, Input: &Input{Kind: InputFrame}})
+		out, err = t.call(ctx, 10*time.Second, command{Op: opManual, Input: &Input{Kind: InputFrame}})
 	}
 	if err != nil {
-		b.closeLocked()
+		t.closeLocked()
 		slog.Warn("浏览器接管通信失败", "err", err)
 		return Frame{}, errors.New("浏览器操作失败，无法获取页面或保存状态")
 	}
 	if out.Error != "" {
 		return Frame{}, errors.New("无法接管当前页面：" + out.Error)
 	}
-	if input.Kind == InputFinish {
-		if warning, err := b.page.session.checkpoint(ctx); err != nil || warning != "" {
-			return Frame{}, errors.New("交还浏览器时保存网站状态失败")
-		}
-	}
 	return Frame{Warning: out.Warning, Origin: out.Origin, Image: out.Image}, nil
 }
 
-// ReadPage 在用户接管期间供 Agent 读取当前视口的可见文字，不导出网站状态。
-// ctx 控制本次读取，最多等待 5 秒。页面尚未就绪时返回错误，不会新建页面。
-func (b *Tab) ReadPage(ctx context.Context) (string, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.owner.Err() != nil {
+// ClearRefs 在用户交还控制权时清理旧快照控件引用，确保 Agent 重新观察页面。
+func (t *Tab) ClearRefs(ctx context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed.Load() || t.session.ctx.Err() != nil {
+		return errors.New("浏览会话已结束")
+	}
+	out, err := t.call(ctx, 5*time.Second, command{Op: opComplete})
+	if err != nil {
+		t.closeLocked()
+		return errors.New("浏览器操作失败，无法交还页面")
+	}
+	if out.Error != "" {
+		return errors.New("无法交还当前页面：" + out.Error)
+	}
+	return nil
+}
+
+// ReadPage 在用户接管期间供 Agent 只读当前视口的可见文字，不导出网站状态。
+func (t *Tab) ReadPage(ctx context.Context) (string, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed.Load() || t.session.ctx.Err() != nil {
 		return "", errors.New("侧栏浏览器尚未就绪或已关闭")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	out, err := b.page.call(ctx, command{Op: opRead})
+	out, err := t.call(ctx, 5*time.Second, command{Op: opRead})
 	if err != nil || out.Error != "" {
 		return "", errors.New("暂时读不到侧栏网页，请确认网页已加载后再用 browser_snapshot")
 	}

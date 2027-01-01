@@ -6,6 +6,16 @@ import (
 	"fmt"
 )
 
+var (
+	// ErrBusy 表示当前无法取得浏览器资源或页面控制权。
+	ErrBusy = errors.New("BROWSER_BUSY：浏览器繁忙，请稍后再试，本轮不要重试")
+	// ErrUserRequired 表示当前步骤需要用户接管，调用方应保留页面供用户操作。
+	ErrUserRequired = errors.New("USER_REQUIRED，请交给用户操作")
+)
+
+// MaxStateBytes 是单个用户的网站状态 JSON 允许占用的最大字节数。
+const MaxStateBytes = 2 << 20
+
 // Action 是 Agent 可以请求的页面操作。工具名由 browser_ 和操作名组成。
 type Action string
 
@@ -22,6 +32,14 @@ const (
 	ActionSnapshot Action = "snapshot"
 	ActionClose    Action = "close" // 关闭当前标签页
 )
+
+// Snapshot 是一次 Agent 页面操作的结果。
+// MarkedImage 供模型识别控件，PreviewImage 供上层推送前端预览（可能为空）。
+type Snapshot struct {
+	Text         string
+	MarkedImage  string // Base64 JPEG
+	PreviewImage []byte // 原始 JPEG 字节
+}
 
 // commandOp 将服务管理命令与 Agent 可调用的页面操作分开。
 type commandOp string
@@ -51,9 +69,6 @@ func (a Action) pageCommand(value, ref string) (command, error) {
 	}
 	return command{Op: commandOp(a), Value: value, Ref: ref}, nil
 }
-
-// MaxStateBytes 是单个用户的网站状态 JSON 允许占用的最大字节数。
-const MaxStateBytes = 2 << 20
 
 // command 是发给浏览器服务的请求。会话管理命令只需定位到 ID，页面操作还需指定 Tab。
 type command struct {

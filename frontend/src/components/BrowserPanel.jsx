@@ -47,7 +47,7 @@ function BrowserControl({ botId, mode, setMode }) {
       socket.onopen = socket.onmessage = socket.onclose = null
       socket.close()
     }
-    socket.onopen = () => socket.send(JSON.stringify({ botId: botId || '0', token: auth.token() }))
+    socket.onopen = () => socket.send(JSON.stringify({ botId, token: auth.token() }))
     socket.onmessage = ({ data }) => {
       const next = JSON.parse(data)
       if (next.error) {
@@ -57,7 +57,6 @@ function BrowserControl({ botId, mode, setMode }) {
         return
       }
       if (next.done) {
-        if (!botId) return setMode('')
         agent = true
         setMode('agent')
         input.received(origin, true)
@@ -139,7 +138,7 @@ function BrowserControl({ botId, mode, setMode }) {
     </> : <p role="status">{status || (watching ? '等待 Agent 打开网页' : '输入网址开始浏览')}</p>}
     {frame && <footer>
       <span>{watching ? '已交还当前页。发消息让 Agent 继续操作，关闭侧栏会结束共享。' : '各 Bot 共用网站登录态，其他标签页也可能保存更改。关闭侧栏不会撤销登录。'}</span>
-      <Button onClick={() => send.current(watching ? 'takeover' : 'finish')}>{watching ? '重新接管' : botId ? '完成并交还' : '保存并关闭'}</Button>
+      <Button onClick={() => send.current(watching ? 'takeover' : 'finish')}>{watching ? '重新接管' : '完成并交还'}</Button>
     </footer>}
   </>
 }

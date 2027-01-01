@@ -13,22 +13,43 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-type fixtureProfile struct {
-	state        json.RawMessage
-	loads, saves int
+type fixtureProfileStore struct {
+	mu    sync.Mutex
+	byUID map[int64]json.RawMessage
+	loads atomic.Int32
+	saves atomic.Int32
 }
 
-func (p *fixtureProfile) Load(context.Context) (json.RawMessage, error) {
-	p.loads++
-	return p.state, nil
+func newFixtureProfileStore() *fixtureProfileStore {
+	return &fixtureProfileStore{byUID: make(map[int64]json.RawMessage)}
 }
-func (p *fixtureProfile) Save(_ context.Context, data json.RawMessage) error {
-	p.saves++
-	p.state = data
+
+func (s *fixtureProfileStore) set(userID int64, state json.RawMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.byUID[userID] = state
+}
+
+func (s *fixtureProfileStore) get(userID int64) json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.byUID[userID]
+}
+
+func (s *fixtureProfileStore) Load(_ context.Context, userID int64) (json.RawMessage, error) {
+	s.loads.Add(1)
+	return s.get(userID), nil
+}
+
+func (s *fixtureProfileStore) Save(_ context.Context, userID int64, data json.RawMessage) error {
+	s.saves.Add(1)
+	s.set(userID, data)
 	return nil
 }
 
@@ -156,39 +177,52 @@ func TestChromium(t *testing.T) {
 	ctx := t.Context()
 	// 部署时工作目录可能只有 Go 可执行文件，不能依赖源码目录里的策略文件。
 	t.Chdir(t.TempDir())
-	m, err := NewManager(ctx, "fixture-"+strconv.Itoa(os.Getpid()))
+	profiles := newFixtureProfileStore()
+	// Include a large multi-byte value and an IndexedDB record from a prior context.
+	marker := strings.Repeat("已登录", 10000)
+	profiles.set(1, json.RawMessage(`{"cookies":[],"origins":[{"origin":"`+origin+`",
+ "localStorage":[{"name":"session","value":"`+marker+`"}],
+ "indexedDB":[{"name":"prefs","version":1,"stores":[{"name":"user","autoIncrement":false,
+ "records":[{"key":"a","value":"persisted-record"}],"indexes":[]}]}]}]}`))
+
+	m, err := NewManager(ctx, "fixture-"+strconv.Itoa(os.Getpid()), profiles)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	// Include a large multi-byte value and an IndexedDB record from a prior context.
-	marker := strings.Repeat("已登录", 10000)
-	primary := &fixtureProfile{state: json.RawMessage(`{"cookies":[],"origins":[{"origin":"` + origin + `",
- "localStorage":[{"name":"session","value":"` + marker + `"}],
- "indexedDB":[{"name":"prefs","version":1,"stores":[{"name":"user","autoIncrement":false,
- "records":[{"key":"a","value":"persisted-record"}],"indexes":[]}]}]}]}`)}
+
 	for i := range 4 {
-		profile := primary
-		shot := 0
 		user := int64(1)
 		if i == 2 {
 			user = 2
-			profile = &fixtureProfile{}
 		}
-		b, err := m.NewTab(ctx, user, func(img []byte) { shot = len(img) }, profile)
+		b, err := m.OpenTab(ctx, user)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer b.Close()
+		var lastShot []byte
 		run := func(op Action, val, expect string, ref ...string) {
 			t.Helper()
 			snapshot, e := b.Do(ctx, op, val, strings.Join(ref, ""))
+			if len(snapshot.PreviewImage) > 0 {
+				lastShot = snapshot.PreviewImage
+			}
 			text := snapshot.Text
 			if op != ActionClose && snapshot.MarkedImage == "" {
 				t.Fatalf("%s missing marked image: %v", op, e)
 			}
 			if e != nil || !strings.Contains(text, expect) || strings.Contains(text, "private") || strings.Contains(text, "persisted-record") {
 				t.Fatalf("%s expected %q: %v %s", op, expect, e, text)
+			}
+		}
+		finishManual := func() {
+			t.Helper()
+			if err := b.ClearRefs(ctx); err != nil {
+				t.Fatal("clear refs:", err)
+			}
+			if warning, err := b.SaveState(ctx); err != nil || warning != "" {
+				t.Fatalf("save state: %v %q", err, warning)
 			}
 		}
 		if i == 2 {
@@ -208,45 +242,46 @@ func TestChromium(t *testing.T) {
 			run(ActionOpen, origin+"/form", "div 立即登录")
 			run(ActionClick, "", "browser headers received", "v9:e6")
 			run(ActionOpen, origin+"/login", "password")
-			shot = 0
 			for _, input := range []Input{
 				{Kind: InputFrame},
 				{Kind: InputDown, X: 50, Y: 25},
 				{Kind: InputUp, X: 50, Y: 25},
 				{Kind: InputText, Text: "test-secret"},
 				{Kind: InputKey, Text: "Enter"},
-				{Kind: InputFinish},
 			} {
 				input.Origin = origin
-				frame, err := b.Control(ctx, input)
+				frame, err := b.Manual(ctx, input)
 				if err != nil {
-					t.Fatalf("control %s: %v", input.Kind, err)
+					t.Fatalf("manual %s: %v", input.Kind, err)
 				}
-				if input.Kind != InputFinish && (len(frame.Image) == 0 || frame.Origin != input.Origin) {
+				if len(frame.Image) == 0 || frame.Origin != input.Origin {
 					t.Fatal("missing operator frame")
 				}
 			}
-			if shot != 0 || !b.Active() || strings.Contains(string(profile.state), "test-secret") {
+			finishManual()
+			if !b.Active() || strings.Contains(string(profiles.get(user)), "test-secret") {
 				t.Fatal("manual form leaked")
 			}
 			run(ActionSnapshot, "", "signed-in")
 			run(ActionOpen, origin+"/cors", "sign in")
-			for _, kind := range []InputKind{InputDown, InputUp, InputFrame, InputFinish} {
-				if _, err := b.Control(ctx, Input{Kind: kind, Origin: origin, X: 50, Y: 25}); err != nil {
+			for _, kind := range []InputKind{InputDown, InputUp, InputFrame} {
+				if _, err := b.Manual(ctx, Input{Kind: kind, Origin: origin, X: 50, Y: 25}); err != nil {
 					t.Fatal(kind, err)
 				}
 			}
-			for _, marker := range []string{"login-ok", "blocked-read", "blocked-write"} {
-				if !strings.Contains(string(profile.state), marker) {
-					t.Errorf("missing CORS result %s", marker)
+			finishManual()
+			for _, m := range []string{"login-ok", "blocked-read", "blocked-write"} {
+				if !strings.Contains(string(profiles.get(user)), m) {
+					t.Errorf("missing CORS result %s", m)
 				}
 			}
 			run(ActionOpen, origin+"/challenge", "HTTP_403 Verify")
-			if frame, err := b.Control(ctx, Input{Kind: InputFrame}); err != nil || len(frame.Image) == 0 {
+			if frame, err := b.Manual(ctx, Input{Kind: InputFrame}); err != nil || len(frame.Image) == 0 {
 				t.Fatal("missing HTTP error page", err)
 			}
-			if _, err := b.Control(ctx, Input{Kind: InputFinish}); err != nil || !strings.Contains(string(profile.state), "frame-loaded") {
-				t.Fatal("missing embedded frame", err)
+			finishManual()
+			if !strings.Contains(string(profiles.get(user)), "frame-loaded") {
+				t.Fatal("missing embedded frame")
 			}
 			for _, op := range []Action{ActionOpen, ActionSnapshot} {
 				snapshot, err := b.Do(ctx, op, origin+"/denied", "")
@@ -263,14 +298,14 @@ func TestChromium(t *testing.T) {
 			run(ActionOpen, origin+"/check", "signed-in")
 			run(ActionOpen, origin+"/logout", "logged out")
 			run(ActionClose, "", "页面已释放")
-			b, err = m.NewTab(ctx, user, nil, profile)
+			b, err = m.OpenTab(ctx, user)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer b.Close()
 			run(ActionOpen, origin+"/check", "anonymous")
 			b.Close()
-			if !strings.Contains(string(primary.state), marker) || !strings.Contains(string(primary.state), "persisted-record") {
+			if !strings.Contains(string(profiles.get(1)), marker) || !strings.Contains(string(profiles.get(1)), "persisted-record") {
 				t.Fatal("localStorage or IndexedDB lost after a cold restart")
 			}
 			continue
@@ -280,7 +315,7 @@ func TestChromium(t *testing.T) {
 			url = origin + "/check"
 		}
 		run(ActionOpen, url, "signed-in")
-		if shot == 0 {
+		if len(lastShot) == 0 {
 			t.Fatal("missing preview")
 		}
 		run(ActionScroll, "down", "Bottom")
@@ -291,7 +326,6 @@ func TestChromium(t *testing.T) {
 		run(ActionFollow, "", "Page two", "v3:e1")
 		run(ActionOpen, other+"/check", "anonymous")
 		if i == 0 {
-			// The editor follows both the former 40-control and 1500-character cutoffs.
 			run(ActionOpen, origin+"/many-controls", "[v6:e65] textarea Editor")
 			run(ActionFill, "editor updated", "editor updated", "v6:e65")
 			snapshot, err := b.Do(ctx, ActionOpen, origin+"/editor", "")
@@ -306,7 +340,6 @@ func TestChromium(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The editor mark sits just above its top-left corner (20, 100).
 			r, g, blue, _ := img.At(22, 84).RGBA()
 			if r <= g || r <= blue {
 				t.Fatal("missing editor mark", r, g, blue)
@@ -326,7 +359,7 @@ func TestChromium(t *testing.T) {
 				t.Fatal("sensitive focus target should require user control", err)
 			}
 		}
-		dir := b.page.session.container.(*container).dir
+		dir := b.session.container.(*container).dir
 		if err := b.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -357,18 +390,18 @@ func TestChromiumSharedTabs(t *testing.T) {
 		fixtureSite(t, w, r)
 	}))
 	defer site.Close()
-	m, err := NewManager(ctx, "tabs-"+sessionID())
+	profiles := newFixtureProfileStore()
+	m, err := NewManager(ctx, "tabs-"+sessionID(), profiles)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	profile := &fixtureProfile{}
-	a, err := m.NewTab(ctx, 1, nil, profile)
+	a, err := m.OpenTab(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	b, err := m.NewTab(ctx, 1, nil, &fixtureProfile{})
+	b, err := m.OpenTab(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +444,7 @@ func TestChromiumSharedTabs(t *testing.T) {
 	if _, err := b.Do(ctx, ActionOpen, site.URL+"/logout", ""); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(profile.state), "private") {
+	if strings.Contains(string(profiles.get(1)), "private") {
 		t.Fatal("logout not written to shared profile")
 	}
 }

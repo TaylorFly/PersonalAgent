@@ -52,13 +52,29 @@ func controlServer(t *testing.T, b *Browsing) (*util.Manager, func(string, int64
 	}
 }
 
-func TestBrowserControlRejectsInvalidToken(t *testing.T) {
-	_, dial := controlServer(t, &Browsing{})
-	conn := dial("invalid", 0)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	if _, _, err := conn.Read(ctx); err == nil || ctx.Err() != nil {
-		t.Fatal("invalid token accepted")
+func TestBrowserControlRejectsInvalidTokenAndEmptyBot(t *testing.T) {
+	auth, dial := controlServer(t, NewBrowsing(nil, nil, nil))
+	validToken, err := auth.Issue(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		token string
+		botID int64
+	}{
+		{"invalid token", "invalid", 1},
+		{"zero bot id", validToken, 0},
+		{"negative bot id", validToken, -5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := dial(tc.token, tc.botID)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if _, _, err := conn.Read(ctx); err == nil || ctx.Err() != nil {
+				t.Fatalf("%s was accepted", tc.name)
+			}
+		})
 	}
 }
 
@@ -90,10 +106,12 @@ func TestBrowserControlMySQL(t *testing.T) {
 	t.Setenv("BROWSER_STATE_KEY", base64.StdEncoding.EncodeToString(key))
 	aead, err := config.BrowserStateCipher()
 	check(err)
-	m, err := browser.NewManager(ctx, rand.Text())
+	repo := NewBotRepository(db)
+	profiles := NewProfileStore(repo, aead)
+	m, err := browser.NewManager(ctx, rand.Text(), profiles)
 	check(err)
 	defer m.Close()
-	b := NewBrowsing(m, NewBotRepository(db), nil, aead)
+	b := NewBrowsing(m, repo, nil)
 	auth, dial := controlServer(t, b)
 	other, err := auth.Issue(u.ID + 1)
 	check(err)
@@ -118,10 +136,11 @@ func TestBrowserControlMySQL(t *testing.T) {
 <div style="height:700px"></div>`))
 	}))
 	defer site.Close()
+
 	waitReleased := func(botID int64) {
 		t.Helper()
 		for {
-			if _, ok := b.pages.Load(browserOwner{u.ID, botID}); !ok {
+			if !b.hasPage(browserOwner{u.ID, botID}) {
 				return
 			}
 			select {
@@ -131,12 +150,19 @@ func TestBrowserControlMySQL(t *testing.T) {
 			}
 		}
 	}
-	conn := dial(token, 0)
+
+	// 未选 Bot（botId=0）直接拒绝。
+	if _, _, err := dial(token, 0).Read(ctx); err == nil || ctx.Err() != nil {
+		t.Fatal("zero botId accepted")
+	}
+
+	conn := dial(token, bot.ID)
 	check(wsjson.Read(ctx, conn, &browser.Frame{}))
 	check(wsjson.Write(ctx, conn, browser.Input{Kind: browser.InputNavigate, Text: site.URL + "/direct-close"}))
 	check(wsjson.Read(ctx, conn, &browser.Frame{}))
 	conn.CloseNow()
-	waitReleased(0)
+	waitReleased(bot.ID)
+
 	conn = dial(token, bot.ID)
 	var frame browser.Frame
 	check(wsjson.Read(ctx, conn, &frame))
@@ -180,8 +206,7 @@ func TestBrowserControlMySQL(t *testing.T) {
 		t.Fatal("manual page closed after agent turn")
 	}
 	readDashboard()
-	profile := &browserProfile{repo: b.repo, aead: aead, user: u.ID}
-	saved, err := profile.Load(ctx)
+	saved, err := profiles.Load(ctx, u.ID)
 	check(err)
 	if !strings.Contains(string(saved), "direct-close") {
 		t.Fatal("disconnect without finish lost the manual cookie")
@@ -251,15 +276,19 @@ func TestBrowserControlMySQL(t *testing.T) {
 	waitReleased(bot.ID)
 
 	// Start from a job-owned context, then keep the sidebar alive past that job.
-	session, err := m.NewTab(ctx, u.ID, nil, profile)
+	session, err := m.OpenTab(ctx, u.ID)
 	check(err)
 	defer session.Close()
 	_, err = session.Do(ctx, browser.ActionOpen, site.URL+"/#/dashboard", "")
 	check(err)
-	if !strings.Contains(string(profile.last), "signed-in") {
+	saved, err = profiles.Load(ctx, u.ID)
+	check(err)
+	if !strings.Contains(string(saved), "signed-in") {
 		t.Fatal("missing saved cookie")
 	}
-	b.pages.Store(owner, &livePage{tab: session})
+	b.mu.Lock()
+	b.pages[owner] = &botPage{tab: session, mode: modeAgent, jobID: job.ID}
+	b.mu.Unlock()
 	conn = dial(token, bot.ID)
 	frame = browser.Frame{}
 	check(wsjson.Read(ctx, conn, &frame))
@@ -272,9 +301,9 @@ func TestBrowserControlMySQL(t *testing.T) {
 	send(browser.Input{Kind: browser.InputNavigate, Text: site.URL + "/idle-close"})
 
 	// 缩短本次等待，取帧不应把截止时间重新推到五分钟后。
-	page := b.lockPage(owner)
+	page := b.lockExisting(owner)
 	page.idle.Reset(time.Second)
-	page.Unlock()
+	page.mu.Unlock()
 	send(browser.Input{Kind: browser.InputFrame})
 	read, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
@@ -282,7 +311,7 @@ func TestBrowserControlMySQL(t *testing.T) {
 		t.Fatal("frame polling prevented idle disconnect")
 	}
 	waitReleased(bot.ID)
-	saved, err = profile.Load(ctx)
+	saved, err = profiles.Load(ctx, u.ID)
 	check(err)
 	if !strings.Contains(string(saved), "idle-close") {
 		t.Fatal("idle disconnect lost the manual cookie")

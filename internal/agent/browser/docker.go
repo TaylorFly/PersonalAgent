@@ -34,7 +34,7 @@ func docker(ctx context.Context, args ...string) (string, error) {
 }
 
 // NewManager 会清理 node 上次运行遗留的容器，同一节点只应启动一个管理进程。
-func NewManager(ctx context.Context, node string) (*Manager, error) {
+func NewManager(ctx context.Context, node string, profiles ProfileStore) (*Manager, error) {
 	tag := fmt.Sprintf("%x", sha256.Sum256([]byte(node)))[:12]
 	label := fmt.Sprintf("swift.browser=%s-%d", tag, os.Getuid())
 	dirPrefix := "/tmp/swift-browser-" + tag + "-slot-"
@@ -57,7 +57,7 @@ func NewManager(ctx context.Context, node string) (*Manager, error) {
 		_ = os.RemoveAll(dir)
 	}
 
-	m := newManager()
+	m := newManager(profiles)
 	m.newInstance = func() instance {
 		id := sessionID()
 		return &container{

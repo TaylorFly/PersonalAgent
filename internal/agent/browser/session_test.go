@@ -34,7 +34,7 @@ func (f *trackingInstance) remove() error {
 // openTestTab 打开一个模拟页面，测试结束时自动回收。
 func openTestTab(t *testing.T, m *Manager, parent context.Context) *Tab {
 	t.Helper()
-	tab, err := m.NewTab(parent, 1, nil, nil)
+	tab, err := m.OpenTab(parent, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,76 +45,77 @@ func openTestTab(t *testing.T, m *Manager, parent context.Context) *Tab {
 	return tab
 }
 
-func TestNewTabStartsSessionBeforeFirstFrame(t *testing.T) {
-	m := testManager(t)
+func TestOpenTabStartsSessionBeforeFirstFrame(t *testing.T) {
+	profiles := newFixtureProfileStore()
+	m := testManager(t, profiles)
 	ctx := t.Context()
-	profile := &fixtureProfile{}
 	starts := 0
 	m.newInstance = func() instance {
 		return &fakeInstance{started: func(context.Context) error {
 			starts++
-			if profile.loads != 1 {
-				t.Errorf("expected profile before container startup, loads=%d", profile.loads)
+			if profiles.loads.Load() != 1 {
+				t.Errorf("expected profile before container startup, loads=%d", profiles.loads.Load())
 			}
 			return nil
 		}}
 	}
-	sidebar, err := m.NewTab(ctx, 1, nil, profile)
+	sidebar, err := m.OpenTab(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sidebar.Close()
-	if !sidebar.Active() || len(m.sessionsByUser) != 1 || profile.loads != 1 || starts != 1 {
-		t.Fatal("NewTab returned before the session was ready")
+	if !sidebar.Active() || len(m.sessions) != 1 || profiles.loads.Load() != 1 || starts != 1 {
+		t.Fatal("OpenTab returned before the session was ready")
 	}
 
-	if _, err := sidebar.Control(ctx, Input{Kind: InputFrame}); err != nil {
+	if _, err := sidebar.Manual(ctx, Input{Kind: InputFrame}); err != nil {
 		t.Fatal(err)
 	}
 	agent := openTestTab(t, m, ctx)
-	if starts != 1 || profile.loads != 1 || profile.saves != 1 {
-		t.Fatalf("starts=%d loads=%d saves=%d", starts, profile.loads, profile.saves)
+	if starts != 1 || profiles.loads.Load() != 1 || profiles.saves.Load() != 1 {
+		t.Fatalf("starts=%d loads=%d saves=%d", starts, profiles.loads.Load(), profiles.saves.Load())
 	}
-	if sidebar.page.session != agent.page.session || sidebar.page.id == agent.page.id {
+	if sidebar.session != agent.session || sidebar.id == agent.id {
 		t.Fatal("sidebar and agent should have distinct pages in one session")
 	}
 }
 
-func TestSidebarCloseSavesOnceAndAlwaysReleases(t *testing.T) {
+func TestExplicitSaveAndCloseAlwaysReleases(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		fail  commandOp
-		saves int
+		saves int32
 	}{
 		{"disconnect", "", 1},
 		{"checkpoint failed", opCheckpoint, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := testManager(t)
+			profiles := newFixtureProfileStore()
+			m := testManager(t, profiles)
 			f := &trackingInstance{fakeInstance: fakeInstance{failOp: tc.fail}}
 			m.newInstance = func() instance { return f }
-			profile := &fixtureProfile{}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			tab, err := m.NewTab(ctx, 1, nil, profile)
+			tab, err := m.OpenTab(ctx, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = tab.Control(ctx, Input{Kind: InputFrame}); err != nil {
+			if _, err = tab.Manual(ctx, Input{Kind: InputFrame}); err != nil {
 				t.Fatal(err)
 			}
 			cancel()
+			_, _ = tab.SaveState(context.Background())
 			tab.Close()
 			tab.Close()
-			if profile.saves != tc.saves || f.drops.Load() != 1 || f.removals.Load() != 1 {
-				t.Fatalf("saves=%d drops=%d removals=%d", profile.saves, f.drops.Load(), f.removals.Load())
+			if profiles.saves.Load() != tc.saves || f.drops.Load() != 1 || f.removals.Load() != 1 {
+				t.Fatalf("saves=%d drops=%d removals=%d", profiles.saves.Load(), f.drops.Load(), f.removals.Load())
 			}
 		})
 	}
 }
 
 func TestConcurrentTabsReleaseFailedSession(t *testing.T) {
-	m := newManager()
+	m := newManager(nil)
 	f := &trackingInstance{}
 	m.newInstance = func() instance { return f }
 	var starts atomic.Int32
@@ -123,7 +124,7 @@ func TestConcurrentTabsReleaseFailedSession(t *testing.T) {
 		// 等两个标签页都拿到引用后再模拟失败，避免测成两次独立启动。
 		for {
 			m.mu.Lock()
-			refs := m.sessionsByUser[1].refs
+			refs := m.sessions[1].refs
 			m.mu.Unlock()
 			if refs == 2 {
 				return errors.New("startup failed")
@@ -141,25 +142,25 @@ func TestConcurrentTabsReleaseFailedSession(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Go(func() {
-			if _, err := m.NewTab(ctx, 1, nil, nil); err == nil {
+			if _, err := m.OpenTab(ctx, 1); err == nil {
 				t.Error("expected startup failure")
 			}
 		})
 	}
 	wg.Wait()
-	if ctx.Err() != nil || starts.Load() != 1 || f.removals.Load() != 1 || len(m.sessionsByUser) != 0 {
-		t.Fatalf("starts=%d removals=%d sessions=%d ctx=%v", starts.Load(), f.removals.Load(), len(m.sessionsByUser), ctx.Err())
+	if ctx.Err() != nil || starts.Load() != 1 || f.removals.Load() != 1 || len(m.sessions) != 0 {
+		t.Fatalf("starts=%d removals=%d sessions=%d ctx=%v", starts.Load(), f.removals.Load(), len(m.sessions), ctx.Err())
 	}
 	m.Close()
 }
 
 func TestClosePageKeepsSiblingAndAllowsReopen(t *testing.T) {
-	m := testManager(t)
+	m := testManager(t, nil)
 	f := &trackingInstance{}
 	m.newInstance = func() instance { return f }
 	ctx := t.Context()
 	a, b := openTestTab(t, m, ctx), openTestTab(t, m, ctx)
-	oldID := a.page.id
+	oldID := a.id
 	if _, err := a.Do(ctx, ActionClose, "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +168,7 @@ func TestClosePageKeepsSiblingAndAllowsReopen(t *testing.T) {
 		t.Fatal("closing a page must drop only that page")
 	}
 	a = openTestTab(t, m, ctx)
-	if a.page.id == oldID || a.page.session != b.page.session {
+	if a.id == oldID || a.session != b.session {
 		t.Fatal("expected a new page in the same user session")
 	}
 	if err := a.Close(); err != nil {
@@ -190,7 +191,7 @@ func TestDropFailure(t *testing.T) {
 		{"rejected", &trackingInstance{rejectDrop: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := testManager(t)
+			m := testManager(t, nil)
 			m.newInstance = func() instance { return tc.instance }
 			ctx := t.Context()
 			a, b := openTestTab(t, m, ctx), openTestTab(t, m, ctx)
@@ -211,7 +212,7 @@ func TestDropFailure(t *testing.T) {
 }
 
 func TestConcurrentTabClose(t *testing.T) {
-	m := testManager(t)
+	m := testManager(t, nil)
 	f := &trackingInstance{}
 	m.newInstance = func() instance { return f }
 	ctx := t.Context()
@@ -230,17 +231,17 @@ func TestConcurrentTabClose(t *testing.T) {
 	}
 }
 
-func TestNewTabFailureKeepsSibling(t *testing.T) {
-	m := testManager(t)
+func TestOpenTabFailureKeepsSibling(t *testing.T) {
+	m := testManager(t, nil)
 	f := &trackingInstance{}
 	m.newInstance = func() instance { return f }
 	ctx := t.Context()
 	sibling := openTestTab(t, m, ctx)
 	f.failOp = opNewPage
-	if tab, err := m.NewTab(ctx, 1, nil, nil); err == nil || tab != nil {
-		t.Fatal("NewTab did not report a page creation failure")
+	if tab, err := m.OpenTab(ctx, 1); err == nil || tab != nil {
+		t.Fatal("OpenTab did not report a page creation failure")
 	}
-	if f.drops.Load() != 1 || f.removals.Load() != 0 || sibling.page.session.refs != 1 {
+	if f.drops.Load() != 1 || f.removals.Load() != 0 || sibling.session.refs != 1 {
 		t.Fatal("failure must release only the failed page")
 	}
 	if _, err := sibling.Do(ctx, ActionSnapshot, "", ""); err != nil {
@@ -249,11 +250,11 @@ func TestNewTabFailureKeepsSibling(t *testing.T) {
 }
 
 func TestTabSurvivesCreatingJob(t *testing.T) {
-	m := testManager(t)
+	m := testManager(t, nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	tab := openTestTab(t, m, ctx)
 	cancel()
-	if _, err := tab.Control(t.Context(), Input{Kind: InputFrame}); err != nil {
+	if _, err := tab.Manual(t.Context(), Input{Kind: InputFrame}); err != nil {
 		t.Fatal("sidebar lost the page after job cancellation", err)
 	}
 	m.Close()
