@@ -189,10 +189,10 @@ export default function ChatView() {
       <header>
         <button className="menu" aria-label="打开侧栏" aria-expanded={open} onClick={() => setOpen(true)}><Icon name="menu" /></button>
         <h1>{active ? active.title : 'Swift 概览'}</h1>
-        <Button variant="ghost" icon={<Icon name="clock" />} onClick={() => setDrawer('tasks')}>定时</Button>
-        <Button variant="ghost" icon={<Icon name="memory" />} onClick={() => setDrawer('memories')}>记忆</Button>
+        <Button className="hdr-icon-mobile" variant="ghost" aria-label="定时任务" title="定时任务" icon={<Icon name="clock" />} onClick={() => setDrawer('tasks')}>定时</Button>
+        <Button className="hdr-icon-mobile" variant="ghost" aria-label="长期记忆" title="长期记忆" icon={<Icon name="memory" />} onClick={() => setDrawer('memories')}>记忆</Button>
         {active && !mode && active.frame && <Button variant="ghost" onClick={() => setMode('preview')}>查看浏览器</Button>}
-        {active && !mode && <Button variant="secondary" disabled={loading} icon={<Icon name="browser" />} onClick={() => setMode('control')}>接管浏览器</Button>}
+        {active && !mode && <Button className="hdr-icon-mobile" variant="secondary" disabled={loading} aria-label="接管浏览器" title="接管浏览器" icon={<Icon name="browser" />} onClick={() => setMode('control')}>接管浏览器</Button>}
       </header>
       <div className="scroll" ref={scroll}>
         {loading ? <p role="status">正在加载对话…</p> : !active ? (
